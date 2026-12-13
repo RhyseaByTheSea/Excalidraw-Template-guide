@@ -1,3 +1,5 @@
+import { Dock, zoomPaper } from "./toolbar";
+import { SpaceTool } from "./space";
 import { Hold } from "./hold";
 import { logical } from "./borders";
 import { borderPanel } from "./border-panel";
@@ -44,6 +46,8 @@ function button(parent: HTMLElement, title: string, icon: string, run: () => voi
 
 export class Session {
   hold: Hold;
+  toolbar: Dock;
+  space: SpaceTool;
   file: any;
   scene: Scene;
   win: Window;
@@ -140,6 +144,11 @@ export class Session {
     };
     tool("move", "Drag to move", "move", () => {});
     this.tools.move.dataset.grip = "move";
+    tool("zoom", "Zoom to template", "scan", (b) => zoomPaper(this, b));
+    tool("adjacent", "Add adjacent box", "panel-right-open", (b) => this.directions(b));
+    tool("title", "Title line", "heading-1", (b) =>
+      this.scene.commit([patch(b, { titleEnabled: !meta(b).titleEnabled })]),
+    );
     tool("link", "Link contents", "link-2", (b) => {
       const layout = new Layout(this.scene.all());
       layout.toggleContents(b.id);
@@ -174,7 +183,10 @@ export class Session {
     tool("more", "More actions", "ellipsis", (b) => this.more(b));
     this.tools.border.classList.add("stp-border-button");
     this.dock = div(this.layer, "dock");
-    button(this.dock, "Study templates", "panels-top-left", () => this.pick());
+    const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => {});
+    const create = button(this.dock, "Study templates", "panels-top-left", () => this.pick());
+    this.space = new SpaceTool(this);
+    this.toolbar = new Dock(this, grip, create);
     this.eye = button(this.dock, "Hide all guides", "eye", () => this.plugin.toggle());
     this.hint = div(this.layer, "hintbar");
     this.hint.hidden = true;
@@ -212,8 +224,37 @@ export class Session {
       },
       false,
     );
-    listen(this.win, "pagehide", () => this.flush());
-    listen(this.root.ownerDocument, "visibilitychange", () => this.flush());
+    listen(this.win, "keydown", (e: KeyboardEvent) => {
+      if (e.key === "Escape" && this.space.engaged) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.reset();
+      }
+    });
+    // WebKit/Chromium can retarget a synthetic touch click to the newly
+    // revealed strip after a canvas tap. Require a fresh press on controls.
+    let fromCanvas = false;
+    listen(this.win, "pointerdown", (e: PointerEvent) => {
+      fromCanvas =
+        e.pointerType !== "mouse" &&
+        (e.target === this.layer || !!(e.target as HTMLElement).closest?.(".excalidraw__canvas"));
+      this.space.contact(e);
+    });
+    listen(this.layer, "click", (e: MouseEvent) => {
+      if (fromCanvas && e.detail > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    });
+    listen(this.layer, "lostpointercapture", (e: PointerEvent) => this.space.cancelPointer(e));
+    listen(this.win, "pagehide", () => {
+      this.space.reset();
+      this.flush();
+    });
+    listen(this.root.ownerDocument, "visibilitychange", () => {
+      if (this.root.ownerDocument.hidden) this.space.reset();
+      this.flush();
+    });
     const observer = new (this.win as any).ResizeObserver(() => this.refresh());
     observer.observe(root);
     this.disposers.push(() => observer.disconnect());
@@ -224,6 +265,8 @@ export class Session {
     this.visibility();
   }
   destroy() {
+    this.space.destroy();
+    this.toolbar.destroy();
     this.touches.clear();
     if (this.masked && !this.api.isDestroyed) this.api.setElementRenderOverrides?.(new Map());
     this.restoreTouch();
@@ -243,9 +286,11 @@ export class Session {
   }
   changed = (elements: any[], s: any) => {
     if (this.view.file !== this.file) {
+      this.space.reset();
       this.layer.hidden = true;
       return;
     }
+    this.space.changed(elements, s);
     if (s.isLoading) return;
 
     const boxes = elements.filter(isBox).map(own);
@@ -308,7 +353,8 @@ export class Session {
     const s = this.state;
     const read = this.readOnly;
     this.dock.hidden = read || !!this.armed || !!this.linkFrom;
-    const id = read ? "" : this.selected || this.hover;
+    this.space.frame();
+    const id = read || this.space.engaged ? "" : this.selected || this.hover;
     const b = id && (this.preview.find((e) => e.id === id) || this.boxes.find((e) => e.id === id));
     const w = this.layer.clientWidth,
       h = this.layer.clientHeight;
@@ -320,6 +366,8 @@ export class Session {
       !!meta(b)?.positionLocked ||
       !!this.panelType ||
       !!this.armed;
+    this.toolbar.position();
+    this.space.position();
     const editing = this.panelType === "borders" || this.panelType === "edit";
     const mask = editing ? this.preview.map((e) => e.id).join(",") : "";
     if (mask !== this.masked && this.api.setElementRenderOverrides) {
@@ -331,7 +379,17 @@ export class Session {
           overrides.set(e.id, { opacity: 0 });
       this.api.setElementRenderOverrides(overrides);
     }
-    paint(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line);
+    paint(
+      this.canvas,
+      s,
+      this.boxes,
+      id,
+      this.preview,
+      this.plugin.hidden,
+      this.drag?.snap?.line,
+      this.space.drawing,
+    );
+    this.space.paint();
     if (this.panelType) {
       this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
       const right = !b || projectCenter(this.panelType === "adjacent" ? this.preview[0] : b, s) < w / 2;
@@ -348,6 +406,8 @@ export class Session {
       }
     if (this.bar.hidden) return;
     this.tools.move.hidden = !!g.positionLocked;
+    this.tools.title.setAttribute("aria-pressed", String(!!g.titleEnabled));
+    this.tools.title.title = g.titleEnabled ? "Hide title line" : "Show title line";
     this.tools.border.style.setProperty("--stp-border", logical(b).strokeColor);
     this.tools.parent.hidden = !g.parent || !this.boxes.some((e) => e.id === g.parent);
     this.tools.family.setAttribute("aria-pressed", String(!!g.peers?.length));
@@ -377,6 +437,7 @@ export class Session {
     if (x + bw > w - 8) x = rect.x - 21 - bw;
     if (x < 8) x = Math.min(w - bw - 12, rect.x + rect.width - bw - 28);
     at(this.bar, clamp(x, w - bw), clamp(rect.y + rect.height / 2 - bh / 2, h - bh));
+    this.toolbar.position();
   }
   visibility() {
     label(
@@ -406,6 +467,7 @@ export class Session {
     this.refresh();
   }
   reset = () => {
+    this.space.reset();
     this.hold?.cancel();
     this.disarm();
     this.drag = null;
@@ -626,6 +688,8 @@ export class Session {
       baseH: height / item.g.scale,
     };
     delete g.edgeInk;
+    g.expansionRegions = [];
+    g.titleEnabled ??= true;
     return { ...bounds, ...item.border, type: "rectangle", customData: { studyTemplate: g } };
   }
   addPaper(preview: any, itemId: string, target?: string, back = false) {
@@ -779,6 +843,7 @@ export class Session {
     if (this.readOnly || e.button !== 0) return;
     this.flush();
     const target = e.target as HTMLElement;
+    if (this.space.down(e)) return;
     const grip = target.closest<HTMLElement>("[data-grip]")?.dataset.grip;
     if (!grip && this.layer.contains(target) && !target.classList.contains("stp-placing")) return;
     if (!grip && !target.closest(".excalidraw__canvas") && target !== this.layer) return;
@@ -854,6 +919,7 @@ export class Session {
     if (!b) this.select("");
   };
   move = (e: PointerEvent) => {
+    if (this.space.move(e)) return;
     this.hold.move(e);
     if (this.drag && e.pointerId === this.drag.id) {
       e.stopImmediatePropagation();
@@ -928,6 +994,7 @@ export class Session {
     this.refresh();
   }
   up = (e: PointerEvent) => {
+    if (this.space.up(e)) return;
     this.hold.up(e);
     this.touches.delete(e.pointerId);
     if (this.drag?.id === e.pointerId) {
@@ -983,6 +1050,7 @@ export class Session {
     if (this.fresh.size) this.scheduleCapture();
   };
   cancelPointer = (e: PointerEvent) => {
+    this.space.cancelPointer(e);
     this.hold.cancel();
     this.touches.delete(e.pointerId);
     this.restoreTouch();

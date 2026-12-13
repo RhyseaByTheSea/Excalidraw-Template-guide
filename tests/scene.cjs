@@ -89,7 +89,7 @@ test("scene recognises supported template rectangles and preserves foreign metad
   const changed = patch(good, { opacity: 50 });
   assert.equal(isBox(changed), true);
   assert.equal(meta(changed).opacity, 50);
-  assert.equal(meta(good).opacity, 36);
+  assert.equal(meta(good).opacity, 16);
   assert.equal(changed.customData.other, "keep");
   const invalid = [
     ink,

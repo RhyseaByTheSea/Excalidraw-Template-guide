@@ -1,0 +1,96 @@
+.stp-layer .stp-strip:not(.stp-wide) {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 3px;
+}
+.stp-layer .stp-strip .stp-tool[aria-pressed="true"]:not(.stp-border-button) {
+  background: color-mix(in srgb, var(--stp-accent) 14%, var(--stp-bg));
+  color: var(--stp-accent);
+}
+.stp-layer .stp-dock .stp-dock-grip {
+  width: 30px;
+}
+.stp-layer .stp-dock .stp-mode-arrow {
+  width: 32px;
+  margin-left: -3px;
+}
+.stp-layer .stp-dock .stp-mode-arrow svg {
+  width: 16px;
+}
+.stp-layer .stp-insert {
+  position: relative;
+}
+.stp-insert[data-mode="ruled"]::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 6px;
+  width: 8px;
+  height: 1.5px;
+  background: currentColor;
+  box-shadow:
+    0 -3px currentColor,
+    0 -6px currentColor;
+}
+.stp-layer .stp-space-menu {
+  position: absolute;
+  width: min(212px, 90vw);
+  cursor: default;
+  background: var(--stp-bg);
+  color: var(--stp-fg);
+  border: 1px solid var(--stp-edge);
+  border-radius: 14px;
+  padding: 5px;
+  box-shadow: 0 8px 24px #0f172921;
+  box-sizing: border-box;
+}
+.stp-layer .stp-space-menu .stp-tool {
+  padding: 7px 10px;
+  height: auto;
+  width: 100%;
+  min-height: 54px;
+  font: inherit;
+  font-weight: 600;
+  justify-content: flex-start;
+  gap: 10px;
+  text-align: left;
+}
+.stp-space-menu small {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.78;
+}
+.stp-layer .stp-space-menu [aria-checked="true"] {
+  background: color-mix(in srgb, var(--stp-accent) 12%, var(--stp-bg));
+  color: var(--stp-accent);
+}
+.stp-layer.stp-space-armed {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ns-resize;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.stp-layer .stp-space-note {
+  position: absolute;
+  pointer-events: none;
+  max-width: min(280px, 85%);
+  padding: 7px 12px;
+  color: #fff;
+  background: #2659bd;
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border-radius: 10px;
+  box-shadow: 0 3px 12px #0c205029;
+  z-index: 5;
+}
+.stp-layer .stp-warning {
+  background: #a14122;
+}
+.stp-layer .stp-dock {
+  z-index: 1;
+}

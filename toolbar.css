@@ -1,0 +1,22 @@
+.stp-layer .stp-dock {
+  width: max-content;
+  flex-wrap: wrap;
+  overflow: visible;
+}
+.stp-layer .stp-dock .stp-dock-create,
+.stp-layer .stp-dock .stp-dock-grip {
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.stp-layer .stp-dock .stp-dock-grip {
+  color: var(--text-muted, #67728b);
+  cursor: grab;
+  background: transparent;
+}
+.stp-layer .stp-dock.stp-dock-moving {
+  z-index: 3;
+  box-shadow: 0 8px 24px #17223538;
+}
+.stp-layer .stp-dock-moving .stp-tool {
+  cursor: grabbing;
+}

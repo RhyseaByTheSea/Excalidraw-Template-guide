@@ -58,7 +58,7 @@
   background: var(--background-modifier-hover, #eef2fb);
 }
 .stp-layer .stp-tool[aria-pressed="true"],
-.stp-dock .stp-tool:first-child {
+.stp-dock .stp-dock-create {
   background: var(--stp-accent);
   color: var(--text-on-accent, #fff);
 }

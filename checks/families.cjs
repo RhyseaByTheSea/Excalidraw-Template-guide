@@ -71,6 +71,17 @@ require("./harness.cjs")((p) =>
       await p.touchscreen.tap(475, 250);
       await wait();
       assert.equal(meta((await scene())[0]).peers[0], b.id);
+      // Some tablet browsers dispatch a click on whatever button has just
+      // appeared under the finger. The original press began on the canvas.
+      assert.equal(
+        await p.evaluate(() => {
+          s.tools.family.dispatchEvent(
+            new PointerEvent("click", { bubbles: true, detail: 1, pointerType: "touch" }),
+          );
+          return s.linkFrom;
+        }),
+        "",
+      );
       await select(230, 235);
       await more("Unlink box");
       assert.deepEqual(meta((await scene())[1]).peers, []);

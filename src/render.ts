@@ -58,8 +58,9 @@ export function paint(
   preview: any[],
   hidden: boolean,
   snapLine?: any[],
+  insert = false,
 ) {
-  if (!boxes.length && !preview.length) {
+  if (!boxes.length && !preview.length && !insert) {
     if (canvas.width) canvas.width = 0;
     return;
   }
@@ -92,7 +93,7 @@ export function paint(
   if (drafts.has(undefined)) papers.push(drafts.get(undefined));
   const draw = (box: any, draft: boolean, outline = false) => {
     const g = meta(box);
-    const active = box.id === selected || draft || family.has(box.id);
+    const active = box.id === selected || (draft && !insert) || family.has(box.id);
     if (outline && !active) return;
     const origin = project(world(box, { x: 0, y: 0 }), state);
     const clip = bounds(viewport.map((p) => local(box, p)));
@@ -104,7 +105,7 @@ export function paint(
     ctx.scale(z, z);
     if (!outline) {
       ctx.clearRect(0, 0, box.width, box.height);
-      if (draft) {
+      if (draft && !insert) {
         ctx.fillStyle = dark ? "#779bff21" : "#436ae912";
         ctx.fillRect(0, 0, box.width, box.height);
         ctx.globalAlpha = 0.8;
@@ -163,7 +164,8 @@ export function paint(
     ctx.scale(z, z);
     ctx.translate(state.scrollX, state.scrollY);
     ctx.strokeStyle = dark ? "#a4c5ff" : "#406be4";
-    ctx.globalAlpha = 0.72;
+    ctx.globalAlpha = insert ? (0.8 * (e.opacity ?? 100)) / 100 : 0.72;
+    if (insert) ctx.lineCap = "round";
     ctx.lineWidth = Math.max(1 / z, e.strokeWidth || 1);
     if (e.points?.length) {
       const b = bounds(e.points.map(([x, y]) => ({ x, y })));

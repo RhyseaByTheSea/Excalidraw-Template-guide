@@ -1,9 +1,9 @@
 {
   "id": "study-templates",
   "name": "Study Templates",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "minAppVersion": "1.8.0",
-  "description": "Adjustable handwriting and diagram guides for Obsidian Excalidraw.",
+  "description": "Create writing and diagram templates, link worksheets and insert space in Obsidian Excalidraw.",
   "author": "Study Templates",
   "isDesktopOnly": false
 }

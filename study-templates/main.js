@@ -455,6 +455,422 @@ function reconcile(elements, ea) {
 }
 
 },
+"./expansion":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Expansion = void 0;
+const geometry_1 = require("./geometry");
+const layers_1 = require("./layers");
+const scene_1 = require("./scene");
+const patterns_1 = require("./patterns");
+const spatial_1 = require("./spatial");
+const south = { x: 0, y: 1 };
+const same = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < spatial_1.EPS;
+const across = (n) => ({ x: n.y, y: -n.x });
+// A line crossing a tilted rectangle has a finite segment inside the box.
+// Use its midpoint, rather than a corner or the axis-aligned bounding box.
+function intersection(box, axis, start) {
+    const p = (0, geometry_1.local)(box, start);
+    const [u, v] = (0, spatial_1.axes)(box), tangent = across(axis);
+    const dx = (0, spatial_1.dot)(tangent, u), dy = (0, spatial_1.dot)(tangent, v);
+    let lo = -Infinity, hi = Infinity;
+    for (const [at, dir, size] of [
+        [p.x, dx, box.width],
+        [p.y, dy, box.height],
+    ]) {
+        if (Math.abs(dir) < spatial_1.EPS) {
+            if (at < -spatial_1.EPS || at > size + spatial_1.EPS)
+                return null;
+        }
+        else {
+            const a = -at / dir, b = (size - at) / dir;
+            lo = Math.max(lo, Math.min(a, b));
+            hi = Math.min(hi, Math.max(a, b));
+        }
+    }
+    if (hi - lo < spatial_1.EPS)
+        return null;
+    return {
+        seam: Math.max(0, Math.min(box.height, p.y + (dy * (lo + hi)) / 2)),
+        distance: Math.max(lo, 0, -hi),
+    };
+}
+// Native paths rotate around the bounds midpoint, which may be anywhere
+// relative to their first sample. Never rewrite or normalise the samples.
+function measure(e, axis, owner, at) {
+    const [u, v] = (0, spatial_1.axes)(e);
+    let x = (e.width || 0) / 2, y = (e.height || 0) / 2;
+    if (e.points?.length) {
+        let l = Infinity, r = -Infinity, t = Infinity, b = -Infinity;
+        for (const [a, h] of e.points) {
+            l = Math.min(l, a);
+            r = Math.max(r, a);
+            t = Math.min(t, h);
+            b = Math.max(b, h);
+        }
+        x = (l + r) / 2;
+        y = (t + b) / 2;
+    }
+    const pivot = { x: e.x + x, y: e.y + y };
+    const endpoint = ([a, h]) => (0, spatial_1.add)(pivot, (0, spatial_1.add)((0, spatial_1.mul)(u, a - x), (0, spatial_1.mul)(v, h - y)));
+    const bounds = (paper) => {
+        const n = paper?.down || axis, t = across(n);
+        const center = paper ? (0, geometry_1.local)(paper.box, pivot) : { x: (0, spatial_1.dot)(t, pivot), y: (0, spatial_1.dot)(n, pivot) };
+        let top = Infinity, bottom = -Infinity, left = Infinity, right = -Infinity;
+        if (e.points?.length) {
+            const ux = (0, spatial_1.dot)(t, u), vx = (0, spatial_1.dot)(t, v), uy = (0, spatial_1.dot)(n, u), vy = (0, spatial_1.dot)(n, v);
+            for (const [a, h] of e.points) {
+                const xx = center.x + ux * (a - x) + vx * (h - y), yy = center.y + uy * (a - x) + vy * (h - y);
+                top = Math.min(top, yy);
+                bottom = Math.max(bottom, yy);
+                left = Math.min(left, xx);
+                right = Math.max(right, xx);
+            }
+        }
+        else {
+            const extent = (target) => {
+                const a = Math.abs(x * (0, spatial_1.dot)(u, target)), b = Math.abs(y * (0, spatial_1.dot)(v, target));
+                return e.type === "ellipse" ? Math.hypot(a, b) : e.type === "diamond" ? Math.max(a, b) : a + b;
+            };
+            const w = extent(t), h = extent(n);
+            left = center.x - w;
+            right = center.x + w;
+            top = center.y - h;
+            bottom = center.y + h;
+        }
+        return { e, paper, left, right, top, bottom };
+    };
+    // Unlinked handwriting still follows the paper under it during a canvas
+    // insertion. This is geometric inclusion, never a change to its ownership.
+    let item;
+    if (owner)
+        item = bounds(owner);
+    else {
+        for (let i = at.length - 1; i >= 0; i--) {
+            const { box } = at[i], p = (0, geometry_1.local)(box, pivot);
+            if (p.x < 0 || p.x > box.width || p.y < 0 || p.y > box.height)
+                continue;
+            const b = bounds(at[i]);
+            if (b.left >= -spatial_1.EPS && b.right <= box.width + spatial_1.EPS && b.top >= -spatial_1.EPS && b.bottom <= box.height + spatial_1.EPS)
+                item = b;
+            break;
+        }
+        item ?? (item = bounds());
+    }
+    const pad = e.type === "text" || e.type === "image" ? 0 : (e.strokeWidth || 0) / 2;
+    item.top -= pad;
+    item.bottom += pad;
+    return { item, endpoint };
+}
+// Keep each group, frame, binding graph and continuous split stroke rigid.
+class Components {
+    constructor() {
+        this.parents = new Map();
+        this.groups = new Map();
+        this.tips = new Map();
+    }
+    root(id) {
+        let p = id;
+        while (this.parents.has(p))
+            p = this.parents.get(p);
+        if (p !== id)
+            this.parents.set(id, p);
+        return p;
+    }
+    connect(id, other) {
+        if (!other)
+            return;
+        const a = this.root(id), b = this.root(other);
+        if (a !== b)
+            this.parents.set(a, b);
+    }
+    record(e) {
+        for (const g of e.groupIds || []) {
+            this.connect(e.id, this.groups.get(g));
+            this.groups.set(g, e.id);
+        }
+        for (const ref of e.boundElements || [])
+            this.connect(e.id, ref.id);
+        for (const ref of [e.frameId, e.containerId, e.startBinding?.elementId, e.endBinding?.elementId])
+            this.connect(e.id, ref);
+    }
+    touch(e, pt) {
+        // The splitter preserves the native seed and the exact shared sample.
+        const key = [e.seed, Math.round(pt.x * 1e5), Math.round(pt.y * 1e5)].join("/");
+        this.connect(e.id, this.tips.get(key));
+        this.tips.set(key, e.id);
+    }
+}
+// Associate short handwriting runs with nearby writing baselines in the
+// paper's own coordinates. Existing inserted gaps are already in nearbyRows.
+// A dot above an i or j should travel with its stem, even across a gap.
+function associate(p, items, components) {
+    const g = (0, scene_1.meta)(p.box);
+    const step = (0, patterns_1.pitch)(g) || 32 * g.scale;
+    const marks = [], stems = new Map();
+    const title = (0, patterns_1.titleY)(p.box);
+    if (!(0, patterns_1.writing)(g) && title == null)
+        return;
+    for (const item of items) {
+        const { top, bottom, left, right, e } = item;
+        if (e.type !== "freedraw" && e.type !== "text")
+            continue;
+        const h = bottom - top;
+        // A crossing diagram is moved intact, with no attempt at attaching it to one row.
+        if (h > step * 1.55 && e.type === "freedraw")
+            continue;
+        const target = bottom - Math.min(h, step) * 0.18;
+        const rows = (0, patterns_1.nearbyRows)(p.box, target);
+        const baseline = rows
+            .filter((y) => y > top - spatial_1.EPS && y <= bottom + step * 0.57)
+            .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))[0];
+        // Labels can also be written just below the last line of a section.
+        item.baseline = baseline ?? rows.find((y) => y < top && top - y <= step * 0.22);
+        if (e.type === "freedraw" && h <= step * 0.29 && right - left < step * 0.4)
+            marks.push(item);
+        else if (item.baseline !== undefined && right - left < step * 3) {
+            for (let k = Math.floor(left / step); k <= Math.floor(right / step); k++) {
+                if (!stems.has(k))
+                    stems.set(k, []);
+                stems.get(k).push(item);
+            }
+        }
+    }
+    for (const mark of marks) {
+        const x = (mark.left + mark.right) / 2, k = Math.floor(x / step);
+        let best, score = Infinity;
+        for (let j = k - 1; j <= k + 1; j++)
+            for (const stem of stems.get(j) || []) {
+                const dx = Math.max(0, stem.left - x, x - stem.right), gap = stem.top - mark.bottom;
+                if (dx > step * 0.14 || gap < -step * 0.2 || gap > step * 0.44)
+                    continue;
+                const d = dx + Math.abs(gap);
+                if (d < score) {
+                    best = stem;
+                    score = d;
+                }
+            }
+        if (best) {
+            mark.baseline = best.baseline;
+            components.connect(mark.e.id, best.e.id);
+        }
+    }
+    // Include the full extent of a rigid object sharing a row. For example,
+    // a labelled diagram crossing the boundary moves with its bound text.
+    const spans = new Map();
+    for (const i of items) {
+        const id = components.root(i.e.id);
+        const r = spans.get(id) ?? { top: i.top, bottom: i.bottom };
+        r.top = Math.min(r.top, i.top);
+        r.bottom = Math.max(r.bottom, i.bottom);
+        spans.set(id, r);
+    }
+    for (const item of items) {
+        const y = item.baseline;
+        if (y === undefined)
+            continue;
+        const span = spans.get(components.root(item.e.id));
+        const r = p.rows.get(y) ?? { top: y, bottom: y };
+        r.top = Math.min(r.top, span.top);
+        r.bottom = Math.max(r.bottom, span.bottom);
+        p.rows.set(y, r);
+    }
+}
+function protect(p, seam) {
+    // Allow for adjacent letters, ascenders and descenders. If any part of
+    // the row would move, include that row's original guide in the move.
+    for (const row of Array.from(p.rows.values()).sort((a, b) => b.top - a.top)) {
+        if (row.top < seam && row.bottom >= seam - spatial_1.EPS)
+            seam = Math.max(0, row.top - spatial_1.EPS * 8);
+    }
+    return seam;
+}
+/** An immutable drag snapshot. Only preview() runs on pointer movement.
+ * Scene.commit consumes the returned changes with no capture/split targets. */
+class Expansion {
+    constructor(all, start, mode) {
+        this.mode = mode;
+        this.step = 0;
+        // Expose local cuts to draw a truthful preview when several different
+        // paper orientations or protected rows intersect the same gesture.
+        this.cuts = new Map();
+        this.actions = [];
+        this.nesting = [];
+        const live = all.filter((e) => !e.isDeleted && !e.customData?.studyBorder);
+        const boxes = live.filter(scene_1.isBox).map(scene_1.own);
+        const primary = (0, layers_1.topAt)(boxes, start);
+        this.axis = primary ? (0, spatial_1.direction)(primary, "s") : south;
+        this.boundary = start;
+        const papers = boxes.map((box) => ({ box, down: (0, spatial_1.direction)(box, "s"), rows: new Map() }));
+        const paperById = new Map(papers.map((p) => [p.box.id, p]));
+        const owners = new Map();
+        const buckets = new Map();
+        for (const p of papers) {
+            const g = (0, scene_1.meta)(p.box);
+            buckets.set(p, []);
+            if (g.linked)
+                for (const id of g.ids)
+                    owners.set(id, p);
+            const parent = paperById.get(g.parent);
+            if (parent && !same(parent.down, p.down) && (0, spatial_1.surrounds)(parent.box, p.box))
+                this.nesting.push([parent.box, p.box]);
+        }
+        const components = new Components(), items = [];
+        for (const e of live) {
+            components.record(e);
+            if ((0, scene_1.isBox)(e))
+                continue;
+            const { item, endpoint } = measure(e, this.axis, owners.get(e.id), papers);
+            if (e.type === "freedraw" && e.points?.length) {
+                components.touch(e, endpoint(e.points[0]));
+                components.touch(e, endpoint(e.points[e.points.length - 1]));
+            }
+            if (item.paper)
+                buckets.get(item.paper).push(item);
+            items.push(item);
+        }
+        let reference = paperById.get(primary?.id);
+        if (!reference) {
+            let best = Infinity;
+            for (const p of papers) {
+                if (!(0, patterns_1.writing)((0, scene_1.meta)(p.box)))
+                    continue;
+                const cross = intersection(p.box, this.axis, start);
+                if (cross && cross.distance <= best) {
+                    best = cross.distance;
+                    reference = p;
+                }
+            }
+        }
+        if (this.mode === "ruled" && reference)
+            this.step = (0, patterns_1.repeatPitch)((0, scene_1.meta)(reference.box));
+        if (reference && same(this.axis, reference.down)) {
+            associate(reference, buckets.get(reference), components);
+            const cut = (0, geometry_1.local)(reference.box, start);
+            this.boundary = (0, geometry_1.world)(reference.box, { ...cut, y: protect(reference, cut.y) });
+        }
+        const line = (0, spatial_1.dot)(this.axis, this.boundary);
+        for (const p of papers) {
+            const range = (0, spatial_1.span)(p.box, this.axis);
+            if (p.box !== primary && range.lo >= line - spatial_1.EPS) {
+                p.move = true;
+                continue;
+            }
+            if (p.box !== primary && range.hi <= line + spatial_1.EPS)
+                continue;
+            const cut = intersection(p.box, this.axis, this.boundary);
+            if (!cut)
+                continue;
+            if (p !== reference || !same(this.axis, p.down))
+                associate(p, buckets.get(p), components);
+            p.seam = protect(p, cut.seam);
+            this.cuts.set(p.box.id, p.seam);
+        }
+        this.plan(items, papers, components, line);
+        this.issue = this.blocker;
+    }
+    plan(items, papers, components, line) {
+        const groups = new Map();
+        for (const item of items) {
+            const k = components.root(item.e.id);
+            if (!groups.has(k))
+                groups.set(k, []);
+            groups.get(k).push(item);
+        }
+        const incompatible = (element) => {
+            this.blocker = {
+                message: "This would separate connected artwork. Choose a different boundary.",
+                element,
+            };
+        };
+        const rigidPapers = new Map();
+        for (const p of papers) {
+            const k = components.root(p.box.id);
+            if (!rigidPapers.has(k))
+                rigidPapers.set(k, []);
+            rigidPapers.get(k).push(p);
+            const b = p.box, g = (0, scene_1.meta)(b);
+            if (!p.move && p.seam === undefined)
+                continue;
+            if (g.positionLocked || (b.locked && !g.linked && !g.parent && !g.peers?.length)) {
+                this.blocker = { message: "Unlock this template before inserting space.", element: b };
+                return;
+            }
+            this.actions.push({ e: b, axis: p.down, seam: p.seam });
+        }
+        for (const [k, boxes] of rigidPapers) {
+            if (boxes.length < 2 && !groups.has(k))
+                continue;
+            const first = boxes[0];
+            if (boxes.some((p) => p.seam !== undefined || p.move !== first.move || (p.move && !same(p.down, first.down)))) {
+                incompatible(first.box);
+                return;
+            }
+        }
+        const moves = (i) => !i.paper
+            ? i.bottom > line + spatial_1.EPS
+            : i.paper.move ||
+                (i.paper.seam !== undefined && (i.bottom > i.paper.seam + spatial_1.EPS || i.baseline >= i.paper.seam));
+        for (const [k, members] of groups) {
+            const rigid = rigidPapers.get(k)?.[0];
+            if (!rigid?.move && !members.some(moves))
+                continue;
+            const axis = rigid?.down || members[0].paper?.down || south;
+            for (const i of members) {
+                const { e, paper } = i;
+                if (e.locked) {
+                    this.blocker = { message: "Unlock this item before inserting space.", element: e };
+                    return;
+                }
+                if (!same(axis, paper?.down || south) ||
+                    (rigid && !rigid.move) ||
+                    (paper && !moves(i) && (i.baseline !== undefined || paper.seam === undefined))) {
+                    incompatible(e);
+                    return;
+                }
+                this.actions.push({ e, axis });
+            }
+        }
+    }
+    preview(rawDistance, visible) {
+        this.issue = this.blocker;
+        const raw = Number.isFinite(rawDistance) ? Math.max(0, rawDistance) : 0;
+        const distance = this.step ? Math.round(raw / this.step + 1e-10) * this.step : raw;
+        if (distance <= spatial_1.EPS || this.issue)
+            return { changes: [], distance };
+        const changes = [];
+        for (const { e, axis, seam } of this.actions) {
+            const dx = axis.x * distance, dy = axis.y * distance;
+            if (seam === undefined) {
+                // Visibility is a preview optimisation only. Validation always covers
+                // the full drawing, and the final, unfiltered pass includes every item.
+                if (!visible || (0, scene_1.isBox)(e) || visible(e, dx, dy))
+                    changes.push({ ...e, x: e.x + dx, y: e.y + dy });
+                continue;
+            }
+            // Native coordinates are the unrotated rectangle's top-left. Moving
+            // its centre by half the growth preserves its actual rotated top edge.
+            const grown = { ...e, x: e.x + dx / 2, y: e.y + (dy - distance) / 2, height: e.height + distance };
+            changes.push((0, scene_1.patch)(grown, (0, patterns_1.insertRegion)(e, seam, distance, this.step ? this.mode : "empty")));
+        }
+        if (this.nesting.length) {
+            const next = new Map(changes.filter(scene_1.isBox).map((e) => [e.id, e]));
+            for (const [parent, child] of this.nesting) {
+                if (!(0, spatial_1.surrounds)(next.get(parent.id) || parent, next.get(child.id) || child)) {
+                    this.issue = {
+                        message: "This would push a rotated template out of its parent. Insert less space.",
+                        element: child,
+                    };
+                    return { changes: [], distance };
+                }
+            }
+        }
+        return { changes, distance };
+    }
+}
+exports.Expansion = Expansion;
+
+},
 "./geometry":function(module,exports,require){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -1561,12 +1977,21 @@ class StudyTemplates extends Plugin {
             linkOnCreate: true,
             splitInk: true,
             holdDelay: 500,
+            spaceMode: "empty",
+            opacityLines: 16,
+            opacityGraph: 20,
+            opacityDots: 24,
             recent: [],
             favorites: [],
             presets: [],
             ...(await this.loadData()),
         };
-        const prefs = this.prefs, save = this.save;
+        const prefs = this.prefs, save = this.save, resetToolbar = () => {
+            delete prefs.toolbarPosition;
+            for (const session of this.sessions.values())
+                session.refresh();
+            save();
+        };
         if (PluginSettingTab)
             this.addSettingTab(new (class extends PluginSettingTab {
                 constructor(app, plugin) {
@@ -1604,6 +2029,27 @@ class StudyTemplates extends Plugin {
                         prefs.holdDelay = v;
                         save();
                     }));
+                    for (const [name, key] of [
+                        ["Line and grid opacity", "opacityLines"],
+                        ["Graph paper opacity", "opacityGraph"],
+                        ["Dot opacity", "opacityDots"],
+                    ]) {
+                        new Setting(host)
+                            .setName(name)
+                            .setDesc("Default percentage for new templates. Saved presets keep their own opacity.")
+                            .addSlider((s) => s
+                            .setLimits(0, 100, 1)
+                            .setValue(prefs[key])
+                            .setDynamicTooltip()
+                            .onChange((v) => {
+                            prefs[key] = v;
+                            save();
+                        }));
+                    }
+                    new Setting(host)
+                        .setName("Reset toolbar position")
+                        .setDesc("Return the floating template toolbar to the lower right.")
+                        .addButton((b) => b.setButtonText("Reset").onClick(resetToolbar));
                 }
             })(this.app, this));
         this.addCommand({
@@ -1765,7 +2211,17 @@ function picker(host, prefs, choose, save, close, current, show, fit) {
     const list = el(panel, "div", "scroll");
     const categories = ["Writing", "Diagrams", "Study", "Saved"];
     let category = categories.find((c) => c === prefs.pickerTab) || categories[0];
-    const builtins = patterns_1.catalog.map((t) => ({ ...t, g: (0, patterns_1.defaults)(t.id), border: { ...standard } }));
+    const builtins = patterns_1.catalog.map((t) => {
+        const g = (0, patterns_1.defaults)(t.id);
+        const value = t.id === "dots" || t.id === "iso"
+            ? prefs.opacityDots
+            : t.id === "graph"
+                ? prefs.opacityGraph
+                : prefs.opacityLines;
+        if (Number.isFinite(value))
+            g.opacity = value;
+        return { ...t, g, border: { ...standard } };
+    });
     const tabs = categories.map((c) => button(nav, "tab", c, c, () => {
         category = c;
         prefs.pickerTab = c;
@@ -1945,6 +2401,13 @@ function settings(host, box, prefs, preview, commit, save, close, adjacent) {
             square = d.sx === d.sy;
             update({ pattern: id, sx: d.sx, sy: d.sy }, {}, true, true);
         });
+        const title = el(field(body, "Title line"), "input", "check");
+        title.type = "checkbox";
+        title.setAttribute("aria-label", "Title line");
+        title.checked = !!g.titleEnabled;
+        title.addEventListener("change", () => update({ titleEnabled: title.checked }, {}, true, true));
+        if (pattern !== "blank" || g.titleEnabled)
+            range(body, "Opacity", g.opacity, 0, 100, 1, (opacity, final) => update({ opacity }, {}, final), "%");
         function size(label, key, min, max, step, linkedKey) {
             range(body, label, g[key] * scale, min, max, step, (n, final) => {
                 const patch = { [key]: n / scale };
@@ -1984,7 +2447,6 @@ function settings(host, box, prefs, preview, commit, save, close, adjacent) {
                 range(body, "Major line every", g.major, 2, 12, 1, (major, final) => update({ major }, {}, final), " cells");
                 size("Major thickness", "majorWeight", 0.1, 10, 0.1);
             }
-            range(body, "Opacity", g.opacity, 0, 100, 1, (opacity, final) => update({ opacity }, {}, final), "%");
             size("Margin", "margin", 0, 100, 1);
             colour(body, "Guide colour", g.color, true, (color, final) => update({ color }, {}, final));
         }
@@ -2035,6 +2497,7 @@ function settings(host, box, prefs, preview, commit, save, close, adjacent) {
                 delete g.baseH;
                 delete g.owner;
                 delete g.edgeInk;
+                delete g.expansionRegions;
                 delete g.parent;
                 delete g.peers;
                 delete g.apart;
@@ -2073,9 +2536,17 @@ function settings(host, box, prefs, preview, commit, save, close, adjacent) {
 "./patterns":function(module,exports,require){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.catalog = void 0;
+exports.catalog = exports.insertRegion = exports.nearbyRows = exports.titleY = exports.writing = exports.repeatPitch = exports.pitch = void 0;
 exports.defaults = defaults;
 exports.drawPattern = drawPattern;
+const regions_1 = require("./regions");
+var regions_2 = require("./regions");
+Object.defineProperty(exports, "pitch", { enumerable: true, get: function () { return regions_2.pitch; } });
+Object.defineProperty(exports, "repeatPitch", { enumerable: true, get: function () { return regions_2.repeatPitch; } });
+Object.defineProperty(exports, "writing", { enumerable: true, get: function () { return regions_2.writing; } });
+Object.defineProperty(exports, "titleY", { enumerable: true, get: function () { return regions_2.titleY; } });
+Object.defineProperty(exports, "nearbyRows", { enumerable: true, get: function () { return regions_2.nearbyRows; } });
+Object.defineProperty(exports, "insertRegion", { enumerable: true, get: function () { return regions_2.insertRegion; } });
 // All lengths are scene units. A linked scale changes the paper and its
 // ruling together, while ox/oy keep the phase fixed during edge edits.
 exports.catalog = [
@@ -2107,7 +2578,9 @@ function defaults(id) {
         sy: grid ? sx : pattern === "double" ? 64 : 32,
         weight: graph ? 0.8 : 1,
         diameter: 3,
-        opacity: dots ? 54 : graph ? 46 : 36,
+        opacity: dots ? 24 : graph ? 20 : 16,
+        titleEnabled: true,
+        expansionRegions: [],
         color: "auto",
         margin: grid ? 8 : 12,
         major: 5,
@@ -2128,8 +2601,10 @@ function stride(step, zoom, extent, minPixels = 2) {
     return 2 ** Math.ceil(Math.log2(ratio));
 }
 function repeat(lo, hi, origin, step, mark) {
-    const first = Math.ceil((lo - origin) / step);
-    const count = Math.min(4098, Math.floor((hi - origin) / step) - first + 1);
+    // Repeated scaling can leave a seam an ulp either side of a row.
+    // Keep this tolerance smaller than the open end of each strip in ruling().
+    const first = Math.ceil((lo - origin - 2.5e-8) / step);
+    const count = Math.min(4098, Math.floor((hi - origin + 2.5e-8) / step) - first + 1);
     for (let i = 0; i < count; i++)
         mark(origin + (first + i) * step, first + i);
 }
@@ -2138,7 +2613,7 @@ function repeat(lo, hi, origin, step, mark) {
 function drawPattern(ctx, width, height, g, dark, zoom, clip) {
     if (!g ||
         g.visible === false ||
-        g.pattern === "blank" ||
+        (g.pattern === "blank" && !g.titleEnabled) ||
         g.opacity === 0 ||
         !(width > 0 && height > 0) ||
         !Number.isFinite(width + height))
@@ -2158,13 +2633,16 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
         return;
     // Include centres just outside the viewport so thick strokes and dots
     // don't blink off early. The canvas itself clips to the exact viewport.
-    const pad = Math.max(w, majorW, r, 1 / z);
+    const headingWeight = Math.max(3 * w, 2 * majorW, 3 * s);
+    const pad = Math.max(w, majorW, r, 1 / z, headingWeight);
     const l = clip ? Math.max(x0, clip.x - pad) : x0;
     const t = clip ? Math.max(y0, clip.y - pad) : y0;
     const h = clip ? Math.min(x1, clip.x + clip.width + pad) : x1;
     const b = clip ? Math.min(y1, clip.y + clip.height + pad) : y1;
     if (h < l || b < t)
         return;
+    const sheet = (0, regions_1.ruling)(g, height, width);
+    const bands = sheet.visible.filter((band) => band.bottom >= t && band.top <= b);
     ctx.save();
     try {
         ctx.beginPath();
@@ -2188,12 +2666,33 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
             ctx.beginPath();
         };
         ctx.beginPath();
+        if (sheet.title !== null && sheet.title >= t && sheet.title <= b) {
+            line(l, sheet.title, h, sheet.title);
+            stroke(headingWeight);
+        }
+        if (p === "blank")
+            return;
+        const vertical = (x, from, to) => {
+            for (const { top, bottom } of bands) {
+                const a = Math.max(top, from), end = Math.min(bottom, to);
+                if (end > a)
+                    line(x, a, x, end);
+            }
+        };
+        // Original rows, inserted rows and alternating dots all use the same
+        // projection. Empty strips are absent from bands, including vertical grids.
+        const horizontal = (origin, spacing, mark) => {
+            for (const { top, bottom, shift, added } of bands) {
+                const begin = added ? top : Math.max(top, sheet.heading + shift + 1e-7);
+                repeat(Math.max(t, begin), Math.min(b, bottom), origin + shift, spacing, (y, i) => mark(y, i, added));
+            }
+        };
         if (p === "dots" || p === "iso") {
             const pitch = p === "iso" ? (sx * Math.sqrt(3)) / 2 : sy;
             const cols = (h - l) / sx, rows = (b - t) / pitch;
             const factor = Math.max(stride(sx, z, h - l, 4), stride(pitch, z, b - t, 4), 2 ** Math.ceil(Math.log2(Math.max(1, Math.sqrt((cols * rows) / 48000)))));
             let dots = 0;
-            repeat(t, b, oy + y0, pitch * factor, (y, j) => {
+            horizontal(oy + y0, pitch * factor, (y, j) => {
                 const shift = p === "iso" && j % 2 !== 0 ? (sx * factor) / 2 : 0;
                 repeat(l, h, ox + x0 + shift, sx * factor, (x) => {
                     ctx.moveTo(x + r, y);
@@ -2217,33 +2716,37 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
                 if (p === "graph" && (stepX !== sx || i % every === 0))
                     return;
                 if (p !== "axes" || i)
-                    line(x, t, x, b);
+                    vertical(x, t, b);
             });
-            repeat(t, b, ay, stepY, (y, i) => {
+            horizontal(ay, stepY, (y, i, added) => {
                 if (p === "graph" && (stepY !== sy || i % every === 0))
                     return;
-                if (p !== "axes" || i)
+                if (p !== "axes" || i || added)
                     line(l, y, h, y);
             });
             stroke(w, p === "graph" ? 0.48 : p === "axes" ? 0.38 : 1);
             if (p === "graph") {
-                repeat(l, h, ax, sx * every * stride(sx * every, z, h - l), (x) => line(x, t, x, b));
-                repeat(t, b, ay, sy * every * stride(sy * every, z, b - t), (y) => line(l, y, h, y));
+                repeat(l, h, ax, sx * every * stride(sx * every, z, h - l), (x) => vertical(x, t, b));
+                horizontal(ay, sy * every * stride(sy * every, z, b - t), (y) => line(l, y, h, y));
                 stroke(majorW);
             }
             else if (p === "axes") {
                 const k = Math.min(4 * s, sx / 5, sy / 5, (x1 - x0) / 6, (y1 - y0) / 6);
-                if (ay >= y0 && ay <= y1) {
-                    line(l, ay, h, ay);
-                    line(x1 - 2 * k, ay - k, x1, ay);
-                    line(x1 - 2 * k, ay + k, x1, ay);
-                    repeat(l, h, ax, stepX, (x) => line(x, ay - k, x, ay + k));
+                const axisY = sheet.project(ay);
+                if (ay > sheet.heading && axisY >= y0 && axisY <= y1) {
+                    line(l, axisY, h, axisY);
+                    line(x1 - 2 * k, axisY - k, x1, axisY);
+                    line(x1 - 2 * k, axisY + k, x1, axisY);
+                    repeat(l, h, ax, stepX, (x) => line(x, axisY - k, x, axisY + k));
                 }
                 if (ax >= x0 && ax <= x1) {
-                    line(ax, t, ax, b);
-                    line(ax - k, y0 + 2 * k, ax, y0);
-                    line(ax + k, y0 + 2 * k, ax, y0);
-                    repeat(t, b, ay, stepY, (y) => line(ax - k, y, ax + k, y));
+                    vertical(ax, t, b);
+                    const tip = sheet.visible[0]?.top;
+                    if (tip !== undefined) {
+                        line(ax - k, tip + 2 * k, ax, tip);
+                        line(ax + k, tip + 2 * k, ax, tip);
+                    }
+                    horizontal(ay, stepY, (y) => line(ax - k, y, ax + k, y));
                 }
                 stroke(1.8 * w);
             }
@@ -2251,14 +2754,9 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
         }
         // Writing and study paper share the same baseline phase. Lines are
         // cropped at margins even if a side handle moves past the first row.
-        const start = oy + y0;
         const space = Math.min(7 * s, (x1 - x0) / 12);
         const col = x0 + (x1 - x0) * (p === "cornell" ? 0.3 : p === "exam" ? 0.86 : 0.5);
-        const fraction = p === "qa" ? 0.32 : p === "compare" ? 0.16 : 0.75;
-        const section = y0 + (y1 - y0) * fraction;
-        const divider = start + Math.round((section - start) / sy) * sy;
-        const split = divider > y0 && divider < y1;
-        const first = Math.max(t, y0 + Math.min(sy / 2, 6 * s));
+        const { divider, split } = sheet;
         const dash = Math.max(3.5 * w, Math.min(6 * s, sy / 5));
         if (p === "dotted" && dash * z >= 1.5) {
             ctx.lineCap = "round";
@@ -2269,43 +2767,46 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
             if (end > l && a < h)
                 line(Math.max(l, a), y, Math.min(h, end), y);
         };
-        repeat(first, b, start, stepY, (y) => {
-            if (split && ["working", "cornell", "qa", "compare"].includes(p) && Math.abs(y - divider) < sy / 2)
-                return;
-            if (p === "exam") {
-                range(x0, col - space, y);
-            }
-            else if (p === "compare") {
-                range(x0, col - space, y);
-                range(col + space, x1, y);
-            }
-            else if (p === "cornell" && split && y < divider) {
-                range(col + space, x1, y);
-            }
-            else if (p === "checklist") {
-                const box = Math.min(0.5 * sy, 17 * s, (x1 - x0) / 4);
-                if (y - box >= y0) {
+        for (const { top, bottom, origin } of sheet.rows) {
+            if (top > b || bottom < t)
+                continue;
+            repeat(Math.max(t, top), Math.min(b, bottom), origin, stepY, (y) => {
+                if (!sheet.usable(y))
+                    return;
+                if (p === "exam") {
+                    range(x0, col - space, y);
+                }
+                else if (p === "compare") {
+                    range(x0, col - space, y);
+                    range(col + space, x1, y);
+                }
+                else if (p === "cornell" && split && y < divider) {
+                    range(col + space, x1, y);
+                }
+                else if (p === "checklist") {
+                    const box = sheet.checkSize;
                     ctx.rect(x0, y - box, box, box);
                     range(x0 + box + space, x1, y);
                 }
-            }
-            else if (p !== "working" || !split || y > divider) {
-                range(x0, x1, y);
-            }
-        });
+                else {
+                    range(x0, x1, y);
+                }
+            });
+        }
         stroke(w, p === "dotted" || p === "checklist" ? 1 : 0.9);
         ctx.setLineDash([]);
         if (p === "exam" || p === "compare")
-            line(col, y0, col, y1);
+            vertical(col, y0, y1);
         if (split) {
             if (p === "cornell")
-                line(col, y0, col, divider);
-            if (["cornell", "compare", "qa", "working"].includes(p))
+                vertical(col, y0, divider);
+            if (["cornell", "compare", "qa", "working"].includes(p) &&
+                (sheet.title === null || divider > sheet.title))
                 line(x0, divider, x1, divider);
             if (p === "qa")
-                line(x0, y0, x0, divider);
+                vertical(x0, y0, divider);
             if (p === "working")
-                line(x0, divider, x0, y1);
+                vertical(x0, divider, y1);
         }
         stroke(1.8 * w);
     }
@@ -2313,6 +2814,247 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
         ctx.beginPath();
         ctx.restore();
     }
+}
+
+},
+"./regions":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.writing = writing;
+exports.pitch = pitch;
+exports.repeatPitch = repeatPitch;
+exports.insertRegion = insertRegion;
+exports.ruling = ruling;
+exports.titleY = titleY;
+exports.nearbyRows = nearbyRows;
+const EPS = 1e-7;
+const finite = (n, otherwise = 0) => (Number.isFinite(n) ? n : otherwise);
+const scale = (g) => Math.max(0.0001, finite(g.scale, 1));
+const guide = (box) => box.customData.studyTemplate;
+function writing(g) {
+    return ["ruled", "dotted", "exam", "double", "cornell", "compare", "checklist", "qa", "working"].includes(g.pattern);
+}
+function pitch(g) {
+    if (g.pattern === "blank")
+        return 0;
+    const spacing = g.pattern === "iso" ? (finite(g.sx, 24) * Math.sqrt(3)) / 2 : finite(g.sy, 32);
+    return Math.max(0.0001, spacing * scale(g));
+}
+// A single extra isometric row would reverse the stagger of every dot below it.
+function repeatPitch(g) {
+    return pitch(g) * (g.pattern === "iso" ? 2 : 1);
+}
+function regions(g) {
+    const result = [];
+    if (!Array.isArray(g.expansionRegions))
+        return result;
+    let end = -Infinity, total = 0;
+    for (const r of g.expansionRegions) {
+        if (!r || !Number.isFinite(r.start + r.height) || r.start < end - EPS || !(r.height > 0))
+            continue;
+        const start = Math.max(end, r.start);
+        result.push({
+            start,
+            height: r.height,
+            mode: r.mode === "ruled" ? "ruled" : "empty",
+            phase: finite(r.phase, total),
+        });
+        end = start + r.height;
+        total += r.height;
+    }
+    return result;
+}
+/** Return metadata for a box which is about to grow by distance scene units.
+ * Do not mutate the original intervals. Every pointer move reuses the snapshot.
+ */
+function insertRegion(box, seam, distance, mode) {
+    const g = guide(box);
+    if (!Number.isFinite(seam + distance) || distance <= EPS)
+        return g;
+    const s = scale(g);
+    const start = (Math.max(0, Math.min(box.height, seam)) - finite(g.oy)) / s;
+    const height = distance / s;
+    const step = repeatPitch(g);
+    const units = step ? Math.round(distance / step) : 0;
+    if (!units || Math.abs(step * units - distance) > EPS * Math.max(1, step))
+        mode = "empty";
+    const before = [], after = [];
+    let phase = 0;
+    for (const r of regions(g)) {
+        const end = r.start + r.height;
+        if (end <= start + EPS) {
+            before.push(r);
+            phase += r.height;
+        }
+        else if (r.start >= start - EPS) {
+            if (Math.abs(r.start - start) <= EPS)
+                phase = r.phase;
+            after.push({ ...r, start: r.start + height, phase: r.phase + height });
+        }
+        else {
+            phase = r.phase;
+            before.push({ ...r, height: start - r.start });
+            after.push({ ...r, start: start + height, height: end - start, phase: r.phase + height });
+        }
+    }
+    // Store an extra offset only when splitting an earlier strip changed its phase.
+    let accumulated = 0;
+    const expansionRegions = [...before, { start, height, mode, phase }, ...after].map((r) => {
+        const { start, height, mode } = r;
+        const item = Math.abs(r.phase - accumulated) < EPS ? { start, height, mode } : r;
+        accumulated += height;
+        return item;
+    });
+    const result = { ...g, expansionRegions };
+    // An old axes box may have no recorded base height yet.
+    if (g.pattern === "axes" && !Number.isFinite(g.baseH))
+        result.baseH = (box.height - finite(g.oy)) / s;
+    return result;
+}
+/** Convert authored intervals to current local scene coordinates. The original
+ * sheet has a fixed height before insertion. Structural lines (such as Cornell's
+ * divider) occur once on that sheet and are projected through the gaps once.
+ */
+function ruling(g, height, width = Infinity) {
+    const s = scale(g), oy = finite(g.oy), margin = Math.max(0, finite(g.margin)) * s;
+    const sy = pitch(g) || Math.max(0.0001, finite(g.sy, 32) * s);
+    const marks = regions(g);
+    const bands = [];
+    let end = -Infinity, total = 0, cropped = 0;
+    for (const r of marks) {
+        const top = oy + r.start * s;
+        if (top > end)
+            bands.push({ top: end, bottom: top, shift: total, added: false });
+        end = top + r.height * s;
+        // A north handle may have cropped away intervals while retaining the
+        // original metadata. Count only their portion above the current paper.
+        if (top < 0)
+            cropped += Math.min(-top, r.height * s);
+        if (r.mode === "ruled")
+            bands.push({ top, bottom: end, shift: r.phase * s, added: true });
+        total += r.height * s;
+    }
+    bands.push({ top: end, bottom: Infinity, shift: total, added: false });
+    const project = (source) => {
+        let y = source;
+        for (const r of marks) {
+            if (y < oy + r.start * s - EPS)
+                break;
+            y += r.height * s;
+        }
+        return y;
+    };
+    const baseBottom = height - total - margin;
+    const start = oy + margin;
+    const fraction = g.pattern === "qa" ? 0.32 : g.pattern === "compare" ? 0.16 : 0.75;
+    const section = margin + (baseBottom - margin) * fraction;
+    const divider = project(start + Math.round((section - start) / sy) * sy);
+    const split = divider > margin && divider < height - margin;
+    // Keep the title at the first comfortable row below the *current* top
+    // margin. The row lattice itself remains anchored to the original oy.
+    const sourceTop = margin - cropped;
+    const firstHeading = start + sy * Math.ceil((sourceTop + 24 * s - start) / sy - EPS);
+    const heading = g.titleEnabled ? Math.min(baseBottom, firstHeading) : -Infinity;
+    const title = heading > sourceTop + EPS ? project(heading) : null;
+    const panelTitle = title !== null && title > margin && title <= height - margin + EPS ? title : null;
+    const visible = [];
+    for (const band of bands) {
+        const top = band.added
+            ? Math.max(margin, band.top)
+            : Math.max(margin, band.top, sourceTop + band.shift, heading + band.shift);
+        const bottom = Math.min(height - margin, band.bottom);
+        // Coincident endpoints belong to the lower band. The original line exactly
+        // on a cut is translated, never drawn twice on both sides of a new gap.
+        const hi = band.bottom <= height - margin + EPS ? bottom - EPS : bottom;
+        if (hi >= top)
+            visible.push({ ...band, top, bottom: hi });
+    }
+    const excludesDivider = split && ["working", "cornell", "qa", "compare"].includes(g.pattern);
+    const first = sourceTop + Math.min(sy / 2, 6 * s);
+    const checkSize = Math.min(0.5 * sy, 17 * s, (width - 2 * margin) / 4);
+    const rows = visible.map((b) => {
+        let top = b.top;
+        if (!b.added)
+            top = Math.max(top, first + b.shift, heading + b.shift + EPS);
+        if (g.pattern === "working" && split && !b.added)
+            top = Math.max(top, divider + EPS);
+        if (g.pattern === "checklist")
+            top = Math.max(top, margin + checkSize);
+        return { ...b, top, origin: start + b.shift };
+    });
+    const usable = (y) => !excludesDivider || Math.abs(y - divider) > EPS;
+    return { sy, start, visible, rows, title: panelTitle, heading, divider, split, project, usable, checkSize };
+}
+// One immutable paper snapshot can be queried by thousands of pen strokes.
+// Keep contiguous ranges of row numbers, even for million-unit inserts.
+function buildIndex(g, height, width) {
+    const { rows, title, sy, usable } = ruling(g, height, width);
+    const spans = [];
+    if (writing(g)) {
+        for (const { top, bottom, origin } of rows) {
+            const lo = Math.ceil((top - origin - EPS / 4) / sy), hi = Math.floor((bottom - origin + EPS / 4) / sy);
+            if (lo <= hi)
+                spans.push({ origin, lo, hi });
+        }
+    }
+    return { g, height, width, spans, title, sy, usable };
+}
+const rowIndex = new WeakMap();
+function indexFor(box) {
+    const g = guide(box);
+    let cache = rowIndex.get(box);
+    if (!cache || cache.g !== g || box.height !== cache.height || box.width !== cache.width) {
+        cache = buildIndex(g, box.height, box.width);
+        rowIndex.set(box, cache);
+    }
+    return cache;
+}
+function titleY(box) {
+    const g = guide(box);
+    return g.titleEnabled ? indexFor(box).title : null;
+}
+/** Enumerate only lines near the specified position, even on very long notes.
+ * The renderer uses these exact phases and section exclusions too.
+ */
+function nearbyRows(box, y) {
+    const g = guide(box);
+    if (!writing(g) && !g.titleEnabled)
+        return [];
+    const { spans, title, sy, usable } = indexFor(box);
+    const result = title !== null ? [title] : [];
+    if (!spans.length)
+        return result;
+    let l = 0, r = spans.length;
+    while (l < r) {
+        const m = (l + r) >>> 1;
+        const { origin, hi } = spans[m];
+        if (origin + hi * sy < y)
+            l = m + 1;
+        else
+            r = m;
+    }
+    // The first span ending below the sample either contains it or comes
+    // immediately after a blank gap. Read a handful of rows to either side.
+    for (const sign of [-1, 1]) {
+        let count = 0;
+        for (let k = Math.min(l, spans.length - 1); k >= 0 && k < spans.length && count < 5; k += sign) {
+            const { origin, lo, hi } = spans[k];
+            const cut = Math.ceil((y - origin) / sy);
+            let i = sign > 0 ? Math.max(lo, cut) : Math.min(hi, cut - 1);
+            while (i >= lo && i <= hi && count < 5) {
+                const line = origin + i * sy;
+                if (usable(line)) {
+                    result.push(line);
+                    count++;
+                }
+                i += sign;
+            }
+        }
+    }
+    result.sort((a, b) => a - b);
+    const next = result.findIndex((r) => r >= y);
+    const center = next === -1 ? result.length : next;
+    return result.slice(Math.max(0, center - 4), center + 4);
 }
 
 },
@@ -2371,8 +3113,8 @@ function coords(box, state) {
     };
     return points;
 }
-function paint(canvas, state, boxes, selected, preview, hidden, snapLine) {
-    if (!boxes.length && !preview.length) {
+function paint(canvas, state, boxes, selected, preview, hidden, snapLine, insert = false) {
+    if (!boxes.length && !preview.length && !insert) {
         if (canvas.width)
             canvas.width = 0;
         return;
@@ -2403,7 +3145,7 @@ function paint(canvas, state, boxes, selected, preview, hidden, snapLine) {
         papers.push(drafts.get(undefined));
     const draw = (box, draft, outline = false) => {
         const g = (0, scene_1.meta)(box);
-        const active = box.id === selected || draft || family.has(box.id);
+        const active = box.id === selected || (draft && !insert) || family.has(box.id);
         if (outline && !active)
             return;
         const origin = project((0, geometry_1.world)(box, { x: 0, y: 0 }), state);
@@ -2416,7 +3158,7 @@ function paint(canvas, state, boxes, selected, preview, hidden, snapLine) {
         ctx.scale(z, z);
         if (!outline) {
             ctx.clearRect(0, 0, box.width, box.height);
-            if (draft) {
+            if (draft && !insert) {
                 ctx.fillStyle = dark ? "#779bff21" : "#436ae912";
                 ctx.fillRect(0, 0, box.width, box.height);
                 ctx.globalAlpha = 0.8;
@@ -2477,7 +3219,9 @@ function paint(canvas, state, boxes, selected, preview, hidden, snapLine) {
         ctx.scale(z, z);
         ctx.translate(state.scrollX, state.scrollY);
         ctx.strokeStyle = dark ? "#a4c5ff" : "#406be4";
-        ctx.globalAlpha = 0.72;
+        ctx.globalAlpha = insert ? (0.8 * (e.opacity ?? 100)) / 100 : 0.72;
+        if (insert)
+            ctx.lineCap = "round";
         ctx.lineWidth = Math.max(1 / z, e.strokeWidth || 1);
         if (e.points?.length) {
             const b = bounds(e.points.map(([x, y]) => ({ x, y })));
@@ -2688,6 +3432,8 @@ exports.Scene = Scene;
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Session = void 0;
+const toolbar_1 = require("./toolbar");
+const space_1 = require("./space");
 const hold_1 = require("./hold");
 const borders_1 = require("./borders");
 const border_panel_1 = require("./border-panel");
@@ -2773,9 +3519,11 @@ class Session {
         this.disposers = [];
         this.changed = (elements, s) => {
             if (this.view.file !== this.file) {
+                this.space.reset();
                 this.layer.hidden = true;
                 return;
             }
+            this.space.changed(elements, s);
             if (s.isLoading)
                 return;
             const boxes = elements.filter(scene_1.isBox).map(scene_1.own);
@@ -2820,6 +3568,7 @@ class Session {
             this.refresh();
         };
         this.reset = () => {
+            this.space.reset();
             this.hold?.cancel();
             this.disarm();
             this.drag = null;
@@ -2840,6 +3589,8 @@ class Session {
                 return;
             this.flush();
             const target = e.target;
+            if (this.space.down(e))
+                return;
             const grip = target.closest("[data-grip]")?.dataset.grip;
             if (!grip && this.layer.contains(target) && !target.classList.contains("stp-placing"))
                 return;
@@ -2924,6 +3675,8 @@ class Session {
                 this.select("");
         };
         this.move = (e) => {
+            if (this.space.move(e))
+                return;
             this.hold.move(e);
             if (this.drag && e.pointerId === this.drag.id) {
                 e.stopImmediatePropagation();
@@ -2967,6 +3720,8 @@ class Session {
             }
         };
         this.up = (e) => {
+            if (this.space.up(e))
+                return;
             this.hold.up(e);
             this.touches.delete(e.pointerId);
             if (this.drag?.id === e.pointerId) {
@@ -3025,6 +3780,7 @@ class Session {
                 this.scheduleCapture();
         };
         this.cancelPointer = (e) => {
+            this.space.cancelPointer(e);
             this.hold.cancel();
             this.touches.delete(e.pointerId);
             this.restoreTouch();
@@ -3068,6 +3824,9 @@ class Session {
         };
         tool("move", "Drag to move", "move", () => { });
         this.tools.move.dataset.grip = "move";
+        tool("zoom", "Zoom to template", "scan", (b) => (0, toolbar_1.zoomPaper)(this, b));
+        tool("adjacent", "Add adjacent box", "panel-right-open", (b) => this.directions(b));
+        tool("title", "Title line", "heading-1", (b) => this.scene.commit([(0, scene_1.patch)(b, { titleEnabled: !(0, scene_1.meta)(b).titleEnabled })]));
         tool("link", "Link contents", "link-2", (b) => {
             const layout = new layout_1.Layout(this.scene.all());
             layout.toggleContents(b.id);
@@ -3094,7 +3853,10 @@ class Session {
         tool("more", "More actions", "ellipsis", (b) => this.more(b));
         this.tools.border.classList.add("stp-border-button");
         this.dock = div(this.layer, "dock");
-        button(this.dock, "Study templates", "panels-top-left", () => this.pick());
+        const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => { });
+        const create = button(this.dock, "Study templates", "panels-top-left", () => this.pick());
+        this.space = new space_1.SpaceTool(this);
+        this.toolbar = new toolbar_1.Dock(this, grip, create);
         this.eye = button(this.dock, "Hide all guides", "eye", () => this.plugin.toggle());
         this.hint = div(this.layer, "hintbar");
         this.hint.hidden = true;
@@ -3127,8 +3889,38 @@ class Session {
                 e.stopPropagation();
             }
         }, false);
-        listen(this.win, "pagehide", () => this.flush());
-        listen(this.root.ownerDocument, "visibilitychange", () => this.flush());
+        listen(this.win, "keydown", (e) => {
+            if (e.key === "Escape" && this.space.engaged) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                this.reset();
+            }
+        });
+        // WebKit/Chromium can retarget a synthetic touch click to the newly
+        // revealed strip after a canvas tap. Require a fresh press on controls.
+        let fromCanvas = false;
+        listen(this.win, "pointerdown", (e) => {
+            fromCanvas =
+                e.pointerType !== "mouse" &&
+                    (e.target === this.layer || !!e.target.closest?.(".excalidraw__canvas"));
+            this.space.contact(e);
+        });
+        listen(this.layer, "click", (e) => {
+            if (fromCanvas && e.detail > 0) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }
+        });
+        listen(this.layer, "lostpointercapture", (e) => this.space.cancelPointer(e));
+        listen(this.win, "pagehide", () => {
+            this.space.reset();
+            this.flush();
+        });
+        listen(this.root.ownerDocument, "visibilitychange", () => {
+            if (this.root.ownerDocument.hidden)
+                this.space.reset();
+            this.flush();
+        });
         const observer = new this.win.ResizeObserver(() => this.refresh());
         observer.observe(root);
         this.disposers.push(() => observer.disconnect());
@@ -3140,6 +3932,8 @@ class Session {
         this.visibility();
     }
     destroy() {
+        this.space.destroy();
+        this.toolbar.destroy();
         this.touches.clear();
         if (this.masked && !this.api.isDestroyed)
             this.api.setElementRenderOverrides?.(new Map());
@@ -3187,7 +3981,8 @@ class Session {
         const s = this.state;
         const read = this.readOnly;
         this.dock.hidden = read || !!this.armed || !!this.linkFrom;
-        const id = read ? "" : this.selected || this.hover;
+        this.space.frame();
+        const id = read || this.space.engaged ? "" : this.selected || this.hover;
         const b = id && (this.preview.find((e) => e.id === id) || this.boxes.find((e) => e.id === id));
         const w = this.layer.clientWidth, h = this.layer.clientHeight;
         this.bar.hidden = !!this.linkFrom || !b || !!this.panelType || !!this.drag || !!this.armed;
@@ -3198,6 +3993,8 @@ class Session {
                 !!(0, scene_1.meta)(b)?.positionLocked ||
                 !!this.panelType ||
                 !!this.armed;
+        this.toolbar.position();
+        this.space.position();
         const editing = this.panelType === "borders" || this.panelType === "edit";
         const mask = editing ? this.preview.map((e) => e.id).join(",") : "";
         if (mask !== this.masked && this.api.setElementRenderOverrides) {
@@ -3209,7 +4006,8 @@ class Session {
                     overrides.set(e.id, { opacity: 0 });
             this.api.setElementRenderOverrides(overrides);
         }
-        (0, render_1.paint)(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line);
+        (0, render_1.paint)(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line, this.space.drawing);
+        this.space.paint();
         if (this.panelType) {
             this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
             const right = !b || projectCenter(this.panelType === "adjacent" ? this.preview[0] : b, s) < w / 2;
@@ -3227,6 +4025,8 @@ class Session {
         if (this.bar.hidden)
             return;
         this.tools.move.hidden = !!g.positionLocked;
+        this.tools.title.setAttribute("aria-pressed", String(!!g.titleEnabled));
+        this.tools.title.title = g.titleEnabled ? "Hide title line" : "Show title line";
         this.tools.border.style.setProperty("--stp-border", (0, borders_1.logical)(b).strokeColor);
         this.tools.parent.hidden = !g.parent || !this.boxes.some((e) => e.id === g.parent);
         this.tools.family.setAttribute("aria-pressed", String(!!g.peers?.length));
@@ -3249,6 +4049,7 @@ class Session {
         if (x < 8)
             x = Math.min(w - bw - 12, rect.x + rect.width - bw - 28);
         at(this.bar, clamp(x, w - bw), clamp(rect.y + rect.height / 2 - bh / 2, h - bh));
+        this.toolbar.position();
     }
     visibility() {
         label(this.eye, this.plugin.hidden ? "Show all guides" : "Hide all guides", this.plugin.hidden ? "eye-off" : "eye");
@@ -3442,6 +4243,8 @@ class Session {
             baseH: height / item.g.scale,
         };
         delete g.edgeInk;
+        g.expansionRegions = [];
+        g.titleEnabled ?? (g.titleEnabled = true);
         return { ...bounds, ...item.border, type: "rectangle", customData: { studyTemplate: g } };
     }
     addPaper(preview, itemId, target, back = false) {
@@ -3605,6 +4408,502 @@ function projectCenter(b, s) {
 }
 
 },
+"./space":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SpaceTool = void 0;
+const expansion_1 = require("./expansion");
+const scene_1 = require("./scene");
+const geometry_1 = require("./geometry");
+const render_1 = require("./render");
+const spatial_1 = require("./spatial");
+const { setIcon, Notice } = require("obsidian");
+const name = (mode) => (mode === "ruled" ? "Ruled space" : "Empty space");
+const limit = (n, hi) => Math.max(8, Math.min(n, hi - 8));
+const consume = (e) => {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+};
+// Keep display offsets separate from document geometry. Never submit a partial
+// edit during a drag. An unrelated editor update invalidates the snapshot.
+class SpaceTool {
+    constructor(s) {
+        this.s = s;
+        this.choices = new Map();
+        this.active = false;
+        this.timeout = 0;
+        this.overridden = false;
+        this.disposed = false;
+        const doc = s.root.ownerDocument;
+        const key = (parent, title, icon, fn) => {
+            const b = doc.createElement("button");
+            b.type = "button";
+            b.title = title;
+            b.setAttribute("aria-label", title);
+            b.className = "stp-tool";
+            setIcon(b, icon);
+            b.onclick = (e) => {
+                e.stopPropagation();
+                fn();
+            };
+            parent.append(b);
+            return b;
+        };
+        this.trigger = key(s.dock, "Insert space", "unfold-vertical", () => this.active ? s.reset() : this.arm(this.mode));
+        this.trigger.classList.add("stp-insert");
+        this.arrow = key(s.dock, "Space mode", "chevron-down", () => {
+            const open = this.menu.hidden;
+            s.reset();
+            if (open) {
+                this.menu.hidden = false;
+                this.sync();
+                this.position();
+                s.refresh();
+            }
+        });
+        this.arrow.classList.add("stp-mode-arrow");
+        this.arrow.setAttribute("aria-haspopup", "menu");
+        this.menu = doc.createElement("div");
+        this.menu.className = "stp-space-menu";
+        this.menu.hidden = true;
+        this.menu.setAttribute("role", "menu");
+        this.menu.setAttribute("aria-label", "Insert space mode");
+        s.dock.append(this.menu);
+        for (const mode of ["empty", "ruled"]) {
+            const b = key(this.menu, name(mode), mode === "empty" ? "square-dashed" : "align-justify", () => this.arm(mode));
+            b.setAttribute("role", "menuitemradio");
+            const text = doc.createElement("span");
+            text.textContent = name(mode);
+            const detail = doc.createElement("small");
+            detail.textContent = mode === "empty" ? "Drag freely" : "Continue the pattern";
+            text.append(detail);
+            b.append(text);
+            this.choices.set(mode, b);
+        }
+        this.note = doc.createElement("div");
+        this.note.className = "stp-space-note";
+        this.note.hidden = true;
+        this.note.setAttribute("role", "status");
+        s.layer.append(this.note);
+        this.sync();
+    }
+    get engaged() {
+        return this.active || !this.menu.hidden;
+    }
+    get drawing() {
+        return !!this.run || !!this.blocker;
+    }
+    get mode() {
+        return this.s.plugin.prefs.spaceMode === "ruled" ? "ruled" : "empty";
+    }
+    sync() {
+        this.trigger.title = this.active ? "Cancel insertion" : "Insert space · " + name(this.mode);
+        this.trigger.setAttribute("aria-pressed", String(this.active));
+        this.trigger.dataset.mode = this.mode;
+        this.arrow.setAttribute("aria-expanded", String(!this.menu.hidden));
+        for (const [mode, b] of this.choices)
+            b.setAttribute("aria-checked", String(mode === this.mode));
+    }
+    arm(mode) {
+        const s = this.s;
+        if (s.readOnly)
+            return;
+        s.reset();
+        s.flush();
+        if (this.mode !== mode) {
+            s.plugin.prefs.spaceMode = mode;
+            s.plugin.save();
+        }
+        this.active = true;
+        s.layer.classList.add("stp-space-armed");
+        s.hint.replaceChildren();
+        s.hint.textContent = name(mode) + " · Drag down";
+        const close = s.hint.ownerDocument.createElement("button");
+        close.type = "button";
+        close.className = "stp-tool";
+        close.title = "Cancel insertion";
+        close.setAttribute("aria-label", "Cancel insertion");
+        setIcon(close, "x");
+        close.onclick = s.reset;
+        s.hint.append(close);
+        s.hint.hidden = false;
+        this.sync();
+        s.refresh();
+    }
+    position() {
+        if (this.menu.hidden)
+            return;
+        const dock = this.s.dock, host = this.s.layer;
+        const left = limit(dock.offsetLeft + dock.offsetWidth - this.menu.offsetWidth, host.clientWidth - this.menu.offsetWidth);
+        const y = dock.offsetTop >= this.menu.offsetHeight + 16
+            ? dock.offsetTop - this.menu.offsetHeight - 8
+            : dock.offsetTop + dock.offsetHeight + 8;
+        this.menu.style.left = left - dock.offsetLeft + "px";
+        this.menu.style.top = limit(y, host.clientHeight - this.menu.offsetHeight) - dock.offsetTop + "px";
+    }
+    clearOverrides() {
+        if (!this.overridden)
+            return;
+        this.overridden = false;
+        if (!this.s.api.isDestroyed)
+            this.s.api.setElementRenderOverrides?.(new Map());
+    }
+    reset() {
+        const s = this.s, d = this.run;
+        this.run = undefined;
+        if (d && s.layer.hasPointerCapture?.(d.id))
+            s.layer.releasePointerCapture(d.id);
+        if (this.active) {
+            this.active = false;
+            s.layer.classList.remove("stp-space-armed");
+            s.hint.hidden = true;
+            s.hint.replaceChildren();
+            s.preview = [];
+            this.note.hidden = true;
+        }
+        this.menu.hidden = true;
+        this.blocker = undefined;
+        s.win.clearTimeout(this.timeout);
+        this.sync();
+        this.clearOverrides();
+    }
+    destroy() {
+        this.disposed = true;
+        this.reset();
+    }
+    cancelPointer(e) {
+        if (e.pointerId === this.run?.id)
+            this.s.reset();
+    }
+    contact(e) {
+        if (!this.menu.hidden && !this.s.dock.contains(e.target)) {
+            this.menu.hidden = true;
+            this.sync();
+            this.s.refresh();
+        }
+        if (!this.run || e.pointerId === this.run.id)
+            return;
+        if (e.pointerType === "touch" && this.run.pointer === "pen") {
+            consume(e);
+            return;
+        }
+        // A second contact or a new stylus action interrupts the transient gesture.
+        this.s.reset();
+    }
+    matches(d, live) {
+        return (live.length === d.records.length &&
+            live.every((e, i) => e.id === d.records[i].id && e.versionNonce === d.versions[i] && !e.isDeleted));
+    }
+    changed(elements, state) {
+        if (this.disposed || !this.engaged)
+            return;
+        if (state.viewModeEnabled || state.isLoading) {
+            this.s.reset();
+            return;
+        }
+        const d = this.run;
+        if (d && (state.zoom.value !== d.zoom || !this.matches(d, elements))) {
+            this.s.reset();
+            new Notice("The drawing changed. Insert space again.");
+        }
+    }
+    down(e) {
+        const s = this.s;
+        if (!this.active)
+            return false;
+        if (e.target !== s.layer && !e.target.closest(".excalidraw__canvas"))
+            return false;
+        consume(e);
+        if (this.run || !e.isPrimary)
+            return true;
+        if (s.state.newElement || s.state.multiElement || s.state.editingTextElement || s.state.isLoading) {
+            s.reset();
+            new Notice("Finish editing before inserting space.");
+            return true;
+        }
+        s.hint.hidden = true;
+        const pixel = s.pixel(e), start = (0, render_1.unproject)(pixel, s.state);
+        const records = s.scene.all().slice();
+        try {
+            const plan = new expansion_1.Expansion(records, start, this.mode);
+            this.run = {
+                id: e.pointerId,
+                pointer: e.pointerType,
+                start,
+                pixel,
+                plan,
+                records,
+                edges: records.filter((e) => e.customData?.studyBorder),
+                byId: new Map(records.map((el) => [el.id, el])),
+                versions: records.map((el) => el.versionNonce),
+                zoom: s.state.zoom.value,
+                dirty: true,
+                distance: 0,
+                changes: [],
+                lastTime: 0,
+            };
+            s.layer.setPointerCapture(e.pointerId);
+            s.refresh();
+        }
+        catch (err) {
+            s.reset();
+            console.warn("Study Templates could not prepare insertion", err);
+            new Notice("Unable to insert space here. The drawing is unchanged.");
+        }
+        return true;
+    }
+    move(e) {
+        if (!this.active)
+            return false;
+        const d = this.run;
+        if (d?.id === e.pointerId) {
+            consume(e);
+            d.pixel = this.s.pixel(e);
+            d.dirty = true;
+            this.s.refresh();
+        }
+        return true;
+    }
+    distance(d) {
+        const q = (0, render_1.unproject)(d.pixel, this.s.state);
+        return Math.max(0, (0, spatial_1.dot)(d.plan.axis, { x: q.x - d.start.x, y: q.y - d.start.y }));
+    }
+    compute(d, preview = false) {
+        const raw = this.distance(d);
+        const { scrollX, scrollY, width, height } = this.s.state;
+        const w = width / d.zoom, h = height / d.zoom;
+        // Include items entering or leaving the viewport, including paths with
+        // negative point coordinates and off-centre rotation pivots.
+        const visible = (e, dx, dy) => {
+            const x = e.x + scrollX, y = e.y + scrollY, r = (e.width + e.height) * 2 + 16;
+            return ((x >= -r && x <= w + r && y >= -r && y <= h + r) ||
+                (x + dx >= -r && x + dx <= w + r && y + dy >= -r && y + dy <= h + r));
+        };
+        const r = d.plan.preview(raw * d.zoom < 2 ? 0 : raw, preview ? visible : undefined);
+        d.distance = r.distance;
+        d.changes = r.changes;
+        d.dirty = false;
+    }
+    up(e) {
+        const d = this.run, s = this.s;
+        if (!d || d.id !== e.pointerId)
+            return false;
+        consume(e);
+        d.pixel = s.pixel(e);
+        if (s.readOnly ||
+            s.api.isDestroyed ||
+            s.api !== s.view.excalidrawAPI ||
+            !this.matches(d, s.scene.all())) {
+            s.reset();
+            new Notice("The drawing changed. Insert space again.");
+            return true;
+        }
+        try {
+            this.compute(d);
+            const problem = d.plan.issue;
+            s.reset();
+            if (d.distance <= 0)
+                return true;
+            if (problem) {
+                const el = problem.element;
+                new Notice(problem.message, 4200);
+                if (el) {
+                    if ((0, scene_1.isBox)(el))
+                        s.select(el.id);
+                    this.blocker = el;
+                    const r = (0, render_1.project)({ x: el.x + el.width / 2, y: el.y + el.height / 2 }, s.state);
+                    if (r.x < 0 || r.x > s.layer.clientWidth || r.y < 0 || r.y > s.layer.clientHeight) {
+                        s.api.setViewport?.({
+                            target: el.id,
+                            fit: "scale-down",
+                            animation: false,
+                            offsets: { ui: true },
+                        });
+                    }
+                    this.timeout = s.win.setTimeout(() => {
+                        this.blocker = undefined;
+                        s.refresh();
+                    }, 3500);
+                    s.refresh();
+                }
+                return true;
+            }
+            // Omit side-resize/capture options. This operation never repartitions ink.
+            if (d.changes.length)
+                s.scene.commit(d.changes, "IMMEDIATELY");
+        }
+        catch (err) {
+            s.reset();
+            console.warn("Study Templates insertion failed", err);
+            new Notice("Could not complete insertion. Please check the drawing.");
+        }
+        return true;
+    }
+    autoScroll(d) {
+        if (d.plan.issue || this.distance(d) * d.zoom < 6)
+            return false;
+        const s = this.s, r = d.pixel;
+        const speed = (p, extent) => Math.max(-1, Math.min(0, (p - 48) / 48)) + Math.max(0, Math.min(1, (p - extent + 48) / 48));
+        // Follow the insertion axis. Starting a vertical drag near the left or
+        // right edge of the drawing should not scroll it sideways.
+        const axis = d.plan.axis;
+        const velocity = speed(r.x, s.layer.clientWidth) * axis.x + speed(r.y, s.layer.clientHeight) * axis.y;
+        const dx = axis.x * velocity, dy = axis.y * velocity;
+        if (dx === 0 && dy === 0) {
+            d.lastTime = 0;
+            return false;
+        }
+        const now = s.win.performance.now(), multiplier = (Math.min(40, d.lastTime ? now - d.lastTime : 16) * 0.58) / d.zoom;
+        d.lastTime = now;
+        s.api.updateScene({
+            appState: { scrollX: s.state.scrollX - dx * multiplier, scrollY: s.state.scrollY - dy * multiplier },
+            captureUpdate: "NEVER",
+            forceFlushSync: true,
+        });
+        s.refresh();
+        return true;
+    }
+    frame() {
+        const d = this.run, s = this.s;
+        if (!d)
+            return;
+        try {
+            const scrolled = this.autoScroll(d);
+            if (!scrolled && !d.dirty)
+                return;
+            this.compute(d, true);
+            if (!d.changes.length || d.plan.issue) {
+                s.preview = [];
+                this.clearOverrides();
+                return;
+            }
+            const overrides = new Map(), boxes = new Set(), preview = [];
+            const z = d.zoom, state = s.state;
+            for (const e of d.changes) {
+                if ((0, scene_1.isBox)(e)) {
+                    boxes.add(e.id);
+                    overrides.set(e.id, { opacity: 0 });
+                    preview.push(e);
+                    continue;
+                }
+                const orig = d.byId.get(e.id);
+                if (!orig)
+                    continue;
+                overrides.set(e.id, {
+                    offset: { x: e.x - orig.x, y: e.y - orig.y },
+                    ...(e.type === "freedraw" ? { opacity: (e.opacity ?? 100) * 0.48 } : {}),
+                });
+                // Only paint a blue accent on visible objects. Native render offsets
+                // preserve real text, pressure, images and arrows during the drag.
+                const x = (e.x + state.scrollX) * z, y = (e.y + state.scrollY) * z, r = (e.width + e.height + 8) * z;
+                if (x + r >= 0 && y + r >= 0 && x - r <= state.width && y - r <= state.height)
+                    preview.push(e);
+            }
+            for (const e of d.edges)
+                if (boxes.has(e.customData?.studyBorder?.owner))
+                    overrides.set(e.id, { opacity: 0 });
+            s.preview = preview;
+            this.overridden = true;
+            s.api.setElementRenderOverrides?.(overrides);
+        }
+        catch (err) {
+            s.reset();
+            console.warn("Study Templates preview failed", err);
+            new Notice("Space preview cancelled. The drawing is unchanged.");
+        }
+    }
+    paint() {
+        const d = this.run, s = this.s;
+        if (!d && !this.blocker)
+            return;
+        const ctx = s.canvas.getContext("2d"), w = s.canvas.clientWidth, h = s.canvas.clientHeight, z = s.state.zoom.value;
+        if (!ctx || !w || !h)
+            return;
+        ctx.save();
+        const danger = d?.plan.issue?.element || this.blocker;
+        if (d) {
+            const a = (0, render_1.project)(d.plan.boundary, s.state), b = (0, spatial_1.add)(a, (0, spatial_1.mul)(d.plan.axis, d.distance * z)), t = (0, spatial_1.mul)((0, spatial_1.normal)(d.plan.axis), Math.hypot(w, h) * 3);
+            const line = (u, v) => {
+                ctx.moveTo(u.x, u.y);
+                ctx.lineTo(v.x, v.y);
+            };
+            const ink = danger ? "#ee7544" : s.state.theme === "dark" ? "#87baff" : "#356adb";
+            const strip = (u, v, x, y) => {
+                ctx.fillStyle = ink + "20";
+                ctx.beginPath();
+                for (const p of [u, v, y, x])
+                    ctx.lineTo(p.x, p.y);
+                ctx.closePath();
+                ctx.fill();
+                ctx.strokeStyle = ink;
+                ctx.lineWidth = 1.6;
+                ctx.setLineDash([6, 5]);
+                ctx.beginPath();
+                line(u, v);
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.beginPath();
+                line(x, y);
+                ctx.stroke();
+            };
+            const localCuts = [];
+            if (!danger)
+                for (const paper of s.preview) {
+                    const cut = d.plan.cuts.get(paper.id);
+                    if (cut === undefined)
+                        continue;
+                    const at = (x, y) => (0, render_1.project)((0, geometry_1.world)(paper, { x, y }), s.state);
+                    const u = at(0, cut), v = at(paper.width, cut);
+                    if ([u, v].every((point) => Math.abs((0, spatial_1.dot)(d.plan.axis, (0, spatial_1.add)(point, (0, spatial_1.mul)(a, -1)))) < 0.1) &&
+                        Math.cos(paper.angle) * d.plan.axis.y - Math.sin(paper.angle) * d.plan.axis.x > 0)
+                        continue;
+                    localCuts.push({ paper, u, v, x: at(0, cut + d.distance), y: at(paper.width, cut + d.distance) });
+                }
+            ctx.save();
+            for (const { paper } of localCuts) {
+                const start = (0, render_1.project)((0, geometry_1.world)(paper, { x: 0, y: 0 }), s.state);
+                ctx.beginPath();
+                ctx.rect(0, 0, w, h);
+                ctx.translate(start.x, start.y);
+                ctx.rotate(paper.angle);
+                ctx.rect(0, 0, paper.width * z, paper.height * z);
+                ctx.rotate(-paper.angle);
+                ctx.translate(-start.x, -start.y);
+                ctx.clip("evenodd");
+            }
+            strip((0, spatial_1.add)(a, t), (0, spatial_1.add)(a, (0, spatial_1.mul)(t, -1)), (0, spatial_1.add)(b, t), (0, spatial_1.add)(b, (0, spatial_1.mul)(t, -1)));
+            ctx.restore();
+            for (const { u, v, x, y } of localCuts)
+                strip(u, v, x, y);
+            const count = d.plan.step ? Math.round(d.distance / d.plan.step) : 0;
+            const value = d.plan.step
+                ? count + (count === 1 ? " line" : " lines")
+                : Math.round(d.distance * 10) / 10 + " units";
+            const adjusted = Math.abs((0, spatial_1.dot)(d.plan.axis, (0, spatial_1.add)(d.plan.boundary, (0, spatial_1.mul)(d.start, -1)))) * z > 1;
+            const note = this.note;
+            note.textContent = d.plan.issue?.message || (adjusted ? "Row protected · " : "") + "+ " + value;
+            note.classList.toggle("stp-warning", !!d.plan.issue);
+            note.hidden = false;
+            note.style.left = limit(d.pixel.x + 22, w - note.offsetWidth) + "px";
+            note.style.top = limit(d.pixel.y - note.offsetHeight - 32, h - note.offsetHeight) + "px";
+        }
+        if (danger) {
+            const p = (0, render_1.project)(danger, s.state);
+            const pts = danger.points || [], x0 = pts.reduce((v, q) => Math.min(v, q[0]), 0), y0 = pts.reduce((v, q) => Math.min(v, q[1]), 0);
+            const width = danger.width * z, height = danger.height * z;
+            ctx.translate(p.x + x0 * z + width / 2, p.y + y0 * z + height / 2);
+            ctx.rotate(danger.angle || 0);
+            ctx.strokeStyle = "#f07843";
+            ctx.lineWidth = 3;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(-width / 2 - 6, -height / 2 - 6, width + 12, height + 12);
+        }
+        ctx.restore();
+    }
+}
+exports.SpaceTool = SpaceTool;
+
+},
 "./spatial":function(module,exports,require){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -3733,6 +5032,244 @@ function findSnap(movers, others, tol, released) {
             return s;
     }
     return null;
+}
+
+},
+"./toolbar":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Dock = void 0;
+exports.dockArea = dockArea;
+exports.dockPoint = dockPoint;
+exports.avoidStrip = avoidStrip;
+exports.paperTarget = paperTarget;
+exports.zoomPaper = zoomPaper;
+const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+// Normalise against the available travel, so right and bottom anchors survive
+// rotation, a changed toolbar size and switching into a narrow split pane.
+function dockArea(pane, dock, ui) {
+    const w = Math.max(0, pane.width - dock.width);
+    const h = Math.max(0, pane.height - dock.height);
+    const x = Math.min(w / 2, Math.max(8, ui.left || 0));
+    const y = Math.min(h / 2, Math.max(8, ui.top || 0));
+    return {
+        x,
+        y,
+        width: Math.max(0, w - x - Math.max(8, ui.right || 0)),
+        height: Math.max(0, h - y - Math.max(62, ui.bottom || 0)),
+    };
+}
+function dockPoint(area, saved) {
+    const u = Number.isFinite(saved?.x) ? clamp(saved.x, 0, 1) : 1;
+    const v = Number.isFinite(saved?.y) ? clamp(saved.y, 0, 1) : 1;
+    return { x: area.x + area.width * u, y: area.y + area.height * v };
+}
+function relative(area, point) {
+    return {
+        x: area.width ? clamp((point.x - area.x) / area.width, 0, 1) : 1,
+        y: area.height ? clamp((point.y - area.y) / area.height, 0, 1) : 1,
+    };
+}
+// Avoid covering the selected template's edit buttons. This adjustment is
+// temporary and never overwrites the user's saved position.
+function avoidStrip(area, dock, strip) {
+    const left = strip.x - dock.width - 6, right = strip.x + strip.width + 6;
+    const up = strip.y - dock.height - 6, down = strip.y + strip.height + 6;
+    const { x, y } = dock;
+    if (x <= left || y <= up || x >= right || y >= down)
+        return dock;
+    const options = [
+        { x: left, y },
+        { x: right, y },
+        { x, y: up },
+        { x, y: down },
+    ];
+    const dist = (p) => Math.abs(p.x - x) + Math.abs(p.y - y);
+    return (options
+        .filter((p) => p.x >= area.x && p.y >= area.y && p.x <= area.x + area.width && p.y <= area.y + area.height)
+        .sort((a, b) => dist(a) - dist(b))[0] || dock);
+}
+class Dock {
+    constructor(session, grip, create) {
+        this.session = session;
+        this.suppressClick = false;
+        this.dispose = [];
+        this.ui = {};
+        this.down = (e) => {
+            if (e.button !== 0 || !e.isPrimary || this.active)
+                return;
+            this.suppressClick = false;
+            const button = e.currentTarget;
+            const dock = this.session.dock;
+            this.active = {
+                id: e.pointerId,
+                button,
+                start: { x: e.clientX, y: e.clientY },
+                origin: { x: dock.offsetLeft, y: dock.offsetTop },
+                area: this.area(),
+                moved: false,
+            };
+            try {
+                button.setPointerCapture(e.pointerId);
+            }
+            catch { }
+        };
+        this.move = (e) => {
+            const d = this.active;
+            if (!d || d.id !== e.pointerId)
+                return;
+            const dx = e.clientX - d.start.x, dy = e.clientY - d.start.y;
+            if (!d.moved && Math.hypot(dx, dy) < 8)
+                return;
+            d.moved = true;
+            this.suppressClick = true;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            this.session.dock.classList.add("stp-dock-moving");
+            const point = relative(d.area, { x: d.origin.x + dx, y: d.origin.y + dy });
+            this.place(dockPoint(d.area, point));
+            return point;
+        };
+        this.up = (e) => {
+            if (this.active?.id !== e.pointerId)
+                return;
+            const point = this.move(e);
+            this.finish();
+            if (!point)
+                return;
+            const plugin = this.session.plugin;
+            plugin.prefs.toolbarPosition = point;
+            plugin.save();
+            for (const other of plugin.sessions.values())
+                other.refresh();
+        };
+        this.cancel = (e) => {
+            if (!this.active || ("pointerId" in e && e.pointerId !== this.active.id))
+                return;
+            this.suppressClick = true;
+            this.finish();
+            this.position();
+        };
+        grip.classList.add("stp-dock-grip");
+        create.classList.add("stp-dock-create");
+        const listen = (host, name, fn) => {
+            host.addEventListener(name, fn, { capture: true });
+            this.dispose.push(() => host.removeEventListener(name, fn, { capture: true }));
+        };
+        for (const btn of [grip, create]) {
+            listen(btn, "pointerdown", this.down);
+            listen(btn, "lostpointercapture", this.cancel);
+            listen(btn, "contextmenu", (e) => e.preventDefault());
+            listen(btn, "click", (e) => {
+                if (this.suppressClick && e.detail !== 0) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                }
+            });
+        }
+        listen(session.win, "pointermove", this.move);
+        listen(session.win, "pointerup", this.up);
+        listen(session.win, "pointercancel", this.cancel);
+        listen(session.win, "blur", this.cancel);
+    }
+    area() {
+        const { dock, layer, api } = this.session;
+        const width = layer.clientWidth, height = layer.clientHeight;
+        if (this.pane?.width !== width || this.pane?.height !== height) {
+            this.pane = { width, height };
+            this.ui = api.getViewportOffsets?.({ padding: 12 }) || {};
+        }
+        return dockArea(this.pane, { width: dock.offsetWidth, height: dock.offsetHeight }, this.ui);
+    }
+    place(point) {
+        const style = this.session.dock.style;
+        style.left = Math.round(point.x) + "px";
+        style.top = Math.round(point.y) + "px";
+        style.right = style.bottom = "auto";
+    }
+    position() {
+        const s = this.session;
+        const { bar, dock } = s;
+        if (zooms.has(s) && s.selected !== zooms.get(s).id) {
+            zooms.delete(s);
+            setZoomHint(s);
+        }
+        if (this.active || dock.hidden || !dock.offsetWidth)
+            return;
+        const area = this.area();
+        let pt = dockPoint(area, s.plugin.prefs.toolbarPosition);
+        if (!s.plugin.prefs.toolbarPosition) {
+            pt.x = Math.max(area.x, Math.min(pt.x, s.layer.clientWidth - dock.offsetWidth - 14));
+            pt.y = Math.max(area.y, Math.min(pt.y, s.layer.clientHeight - dock.offsetHeight - 84));
+        }
+        if (!bar.hidden && bar.offsetWidth) {
+            pt = avoidStrip(area, { ...pt, width: dock.offsetWidth, height: dock.offsetHeight }, {
+                x: bar.offsetLeft,
+                y: bar.offsetTop,
+                width: bar.offsetWidth,
+                height: bar.offsetHeight,
+            });
+        }
+        this.place(pt);
+    }
+    finish() {
+        const d = this.active;
+        this.active = undefined;
+        if (d?.button.hasPointerCapture?.(d.id))
+            d.button.releasePointerCapture(d.id);
+        this.session.dock.classList.remove("stp-dock-moving");
+    }
+    destroy() {
+        this.dispose.forEach((f) => f());
+        this.finish();
+        zooms.delete(this.session);
+    }
+}
+exports.Dock = Dock;
+// Use Excalidraw's native camera limits for both zoom modes. A viewport-sized
+// slice at the top of a tall template produces width fit without locking scroll.
+function paperTarget(box, available, widthMode) {
+    const c = Math.abs(Math.cos(box.angle || 0)), s = Math.abs(Math.sin(box.angle || 0));
+    const width = c * box.width + s * box.height, fullHeight = c * box.height + s * box.width;
+    const height = widthMode ? Math.min(fullHeight, (width * available.height) / available.width) : fullHeight;
+    return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - fullHeight) / 2, width, height };
+}
+const zooms = new WeakMap();
+function setZoomHint(session) {
+    const zoom = zooms.get(session);
+    session.tools.zoom.title = zoom && !zoom.width ? "Fit template width" : "Fit whole template";
+}
+function zoomPaper(session, box) {
+    const { api, bar, layer } = session;
+    if (!api || api.isDestroyed || !box || session.readOnly)
+        return;
+    const ui = api.getViewportOffsets?.() || {};
+    const w = layer.clientWidth, h = layer.clientHeight;
+    const extra = h >= 480 ? Math.min(w / 3, bar.offsetWidth + 32) : 0;
+    const offsets = {
+        left: Math.max(24, ui.left || 0),
+        top: Math.max(24, ui.top || 0),
+        right: Math.max(24, ui.right || 0) + extra,
+        bottom: Math.max(74, ui.bottom || 0),
+    };
+    const width = w - offsets.left - offsets.right, height = h - offsets.top - offsets.bottom;
+    if (width < 1 || height < 1)
+        return;
+    const last = zooms.get(session);
+    const fullWidth = last?.id === box.id && !last.width;
+    const target = paperTarget(box, { width, height }, fullWidth);
+    if (!(target.width > 0 && target.height > 0))
+        return;
+    if (api.setViewport)
+        api.setViewport({ target, fit: "contain", offsets, animation: false });
+    else {
+        const z = clamp(Math.min(width / target.width, height / target.height), 0.1, 30);
+        const scrollX = (offsets.left + width / 2) / z - target.x - target.width / 2;
+        const scrollY = (offsets.top + height / 2) / z - target.y - target.height / 2;
+        api.updateScene({ appState: { scrollX, scrollY, zoom: { value: z } }, captureUpdate: "NEVER" });
+    }
+    zooms.set(session, { id: box.id, width: fullWidth });
+    setZoomHint(session);
 }
 
 }};

@@ -14,13 +14,22 @@ class StudyTemplates extends Plugin {
       linkOnCreate: true,
       splitInk: true,
       holdDelay: 500,
+      spaceMode: "empty",
+      opacityLines: 16,
+      opacityGraph: 20,
+      opacityDots: 24,
       recent: [],
       favorites: [],
       presets: [],
       ...(await this.loadData()),
     };
     const prefs = this.prefs,
-      save = this.save;
+      save = this.save,
+      resetToolbar = () => {
+        delete prefs.toolbarPosition;
+        for (const session of this.sessions.values()) session.refresh();
+        save();
+      };
     if (PluginSettingTab)
       this.addSettingTab(
         new (class extends PluginSettingTab {
@@ -66,6 +75,29 @@ class StudyTemplates extends Plugin {
                     save();
                   }),
               );
+            for (const [name, key] of [
+              ["Line and grid opacity", "opacityLines"],
+              ["Graph paper opacity", "opacityGraph"],
+              ["Dot opacity", "opacityDots"],
+            ]) {
+              new Setting(host)
+                .setName(name)
+                .setDesc("Default percentage for new templates. Saved presets keep their own opacity.")
+                .addSlider((s) =>
+                  s
+                    .setLimits(0, 100, 1)
+                    .setValue(prefs[key])
+                    .setDynamicTooltip()
+                    .onChange((v) => {
+                      prefs[key] = v;
+                      save();
+                    }),
+                );
+            }
+            new Setting(host)
+              .setName("Reset toolbar position")
+              .setDesc("Return the floating template toolbar to the lower right.")
+              .addButton((b) => b.setButtonText("Reset").onClick(resetToolbar));
           }
         })(this.app, this),
       );

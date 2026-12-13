@@ -1,7 +1,15 @@
 import { catalog, defaults, drawPattern } from "./patterns";
 
 type Item = { id: string; name: string; g: any; border: any };
-type Preferences = { favorites: string[]; recent: string[]; presets: Item[]; pickerTab?: string };
+type Preferences = {
+  opacityLines?: number;
+  opacityGraph?: number;
+  opacityDots?: number;
+  favorites: string[];
+  recent: string[];
+  presets: Item[];
+  pickerTab?: string;
+};
 type Save = () => void;
 
 const standard = { strokeColor: "#1b1b1f", strokeWidth: 1, strokeStyle: "solid" };
@@ -108,7 +116,17 @@ export function picker(
   const list = el(panel, "div", "scroll");
   const categories = ["Writing", "Diagrams", "Study", "Saved"];
   let category = categories.find((c) => c === prefs.pickerTab) || categories[0];
-  const builtins = catalog.map((t) => ({ ...t, g: defaults(t.id), border: { ...standard } }));
+  const builtins = catalog.map((t) => {
+    const g = defaults(t.id);
+    const value =
+      t.id === "dots" || t.id === "iso"
+        ? prefs.opacityDots
+        : t.id === "graph"
+          ? prefs.opacityGraph
+          : prefs.opacityLines;
+    if (Number.isFinite(value)) g.opacity = value;
+    return { ...t, g, border: { ...standard } };
+  });
   const tabs = categories.map((c) =>
     button(nav, "tab", c, c, () => {
       category = c;
@@ -321,6 +339,13 @@ export function settings(
       square = d.sx === d.sy;
       update({ pattern: id, sx: d.sx, sy: d.sy }, {}, true, true);
     });
+    const title = el(field(body, "Title line"), "input", "check");
+    title.type = "checkbox";
+    title.setAttribute("aria-label", "Title line");
+    title.checked = !!g.titleEnabled;
+    title.addEventListener("change", () => update({ titleEnabled: title.checked }, {}, true, true));
+    if (pattern !== "blank" || g.titleEnabled)
+      range(body, "Opacity", g.opacity, 0, 100, 1, (opacity, final) => update({ opacity }, {}, final), "%");
     function size(label: string, key: string, min: number, max: number, step: number, linkedKey?: string) {
       range(body, label, g[key] * scale, min, max, step, (n, final) => {
         const patch = { [key]: n / scale };
@@ -360,7 +385,6 @@ export function settings(
         );
         size("Major thickness", "majorWeight", 0.1, 10, 0.1);
       }
-      range(body, "Opacity", g.opacity, 0, 100, 1, (opacity, final) => update({ opacity }, {}, final), "%");
       size("Margin", "margin", 0, 100, 1);
       colour(body, "Guide colour", g.color, true, (color, final) => update({ color }, {}, final));
     }
@@ -425,6 +449,7 @@ export function settings(
         delete g.baseH;
         delete g.owner;
         delete g.edgeInk;
+        delete g.expansionRegions;
         delete g.parent;
         delete g.peers;
         delete g.apart;

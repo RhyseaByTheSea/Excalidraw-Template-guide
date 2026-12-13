@@ -1,3 +1,6 @@
+import { ruling } from "./regions";
+export { pitch, repeatPitch, writing, titleY, nearbyRows, insertRegion, ExpansionRegion } from "./regions";
+
 // All lengths are scene units. A linked scale changes the paper and its
 // ruling together, while ox/oy keep the phase fixed during edge edits.
 export const catalog: { id: string; name: string; category: string }[] = [
@@ -30,7 +33,9 @@ export function defaults(id: string): any {
     sy: grid ? sx : pattern === "double" ? 64 : 32,
     weight: graph ? 0.8 : 1,
     diameter: 3,
-    opacity: dots ? 54 : graph ? 46 : 36,
+    opacity: dots ? 24 : graph ? 20 : 16,
+    titleEnabled: true,
+    expansionRegions: [],
     color: "auto",
     margin: grid ? 8 : 12,
     major: 5,
@@ -59,8 +64,10 @@ function repeat(
   step: number,
   mark: (position: number, index: number) => void,
 ) {
-  const first = Math.ceil((lo - origin) / step);
-  const count = Math.min(4098, Math.floor((hi - origin) / step) - first + 1);
+  // Repeated scaling can leave a seam an ulp either side of a row.
+  // Keep this tolerance smaller than the open end of each strip in ruling().
+  const first = Math.ceil((lo - origin - 2.5e-8) / step);
+  const count = Math.min(4098, Math.floor((hi - origin + 2.5e-8) / step) - first + 1);
   for (let i = 0; i < count; i++) mark(origin + (first + i) * step, first + i);
 }
 
@@ -78,7 +85,7 @@ export function drawPattern(
   if (
     !g ||
     g.visible === false ||
-    g.pattern === "blank" ||
+    (g.pattern === "blank" && !g.titleEnabled) ||
     g.opacity === 0 ||
     !(width > 0 && height > 0) ||
     !Number.isFinite(width + height)
@@ -103,12 +110,15 @@ export function drawPattern(
 
   // Include centres just outside the viewport so thick strokes and dots
   // don't blink off early. The canvas itself clips to the exact viewport.
-  const pad = Math.max(w, majorW, r, 1 / z);
+  const headingWeight = Math.max(3 * w, 2 * majorW, 3 * s);
+  const pad = Math.max(w, majorW, r, 1 / z, headingWeight);
   const l = clip ? Math.max(x0, clip.x - pad) : x0;
   const t = clip ? Math.max(y0, clip.y - pad) : y0;
   const h = clip ? Math.min(x1, clip.x + clip.width + pad) : x1;
   const b = clip ? Math.min(y1, clip.y + clip.height + pad) : y1;
   if (h < l || b < t) return;
+  const sheet = ruling(g, height, width);
+  const bands = sheet.visible.filter((band) => band.bottom >= t && band.top <= b);
 
   ctx.save();
   try {
@@ -134,6 +144,31 @@ export function drawPattern(
     };
     ctx.beginPath();
 
+    if (sheet.title !== null && sheet.title >= t && sheet.title <= b) {
+      line(l, sheet.title, h, sheet.title);
+      stroke(headingWeight);
+    }
+    if (p === "blank") return;
+    const vertical = (x: number, from: number, to: number) => {
+      for (const { top, bottom } of bands) {
+        const a = Math.max(top, from),
+          end = Math.min(bottom, to);
+        if (end > a) line(x, a, x, end);
+      }
+    };
+    // Original rows, inserted rows and alternating dots all use the same
+    // projection. Empty strips are absent from bands, including vertical grids.
+    const horizontal = (
+      origin: number,
+      spacing: number,
+      mark: (y: number, i: number, added: boolean) => void,
+    ) => {
+      for (const { top, bottom, shift, added } of bands) {
+        const begin = added ? top : Math.max(top, sheet.heading + shift + 1e-7);
+        repeat(Math.max(t, begin), Math.min(b, bottom), origin + shift, spacing, (y, i) => mark(y, i, added));
+      }
+    };
+
     if (p === "dots" || p === "iso") {
       const pitch = p === "iso" ? (sx * Math.sqrt(3)) / 2 : sy;
       const cols = (h - l) / sx,
@@ -144,7 +179,7 @@ export function drawPattern(
         2 ** Math.ceil(Math.log2(Math.max(1, Math.sqrt((cols * rows) / 48000)))),
       );
       let dots = 0;
-      repeat(t, b, oy + y0, pitch * factor, (y, j) => {
+      horizontal(oy + y0, pitch * factor, (y, j) => {
         const shift = p === "iso" && j % 2 !== 0 ? (sx * factor) / 2 : 0;
         repeat(l, h, ox + x0 + shift, sx * factor, (x) => {
           ctx.moveTo(x + r, y);
@@ -167,30 +202,34 @@ export function drawPattern(
       const every = Math.max(2, Math.round(num(g.major, 5)));
       repeat(l, h, ax, stepX, (x, i) => {
         if (p === "graph" && (stepX !== sx || i % every === 0)) return;
-        if (p !== "axes" || i) line(x, t, x, b);
+        if (p !== "axes" || i) vertical(x, t, b);
       });
-      repeat(t, b, ay, stepY, (y, i) => {
+      horizontal(ay, stepY, (y, i, added) => {
         if (p === "graph" && (stepY !== sy || i % every === 0)) return;
-        if (p !== "axes" || i) line(l, y, h, y);
+        if (p !== "axes" || i || added) line(l, y, h, y);
       });
       stroke(w, p === "graph" ? 0.48 : p === "axes" ? 0.38 : 1);
       if (p === "graph") {
-        repeat(l, h, ax, sx * every * stride(sx * every, z, h - l), (x) => line(x, t, x, b));
-        repeat(t, b, ay, sy * every * stride(sy * every, z, b - t), (y) => line(l, y, h, y));
+        repeat(l, h, ax, sx * every * stride(sx * every, z, h - l), (x) => vertical(x, t, b));
+        horizontal(ay, sy * every * stride(sy * every, z, b - t), (y) => line(l, y, h, y));
         stroke(majorW);
       } else if (p === "axes") {
         const k = Math.min(4 * s, sx / 5, sy / 5, (x1 - x0) / 6, (y1 - y0) / 6);
-        if (ay >= y0 && ay <= y1) {
-          line(l, ay, h, ay);
-          line(x1 - 2 * k, ay - k, x1, ay);
-          line(x1 - 2 * k, ay + k, x1, ay);
-          repeat(l, h, ax, stepX, (x) => line(x, ay - k, x, ay + k));
+        const axisY = sheet.project(ay);
+        if (ay > sheet.heading && axisY >= y0 && axisY <= y1) {
+          line(l, axisY, h, axisY);
+          line(x1 - 2 * k, axisY - k, x1, axisY);
+          line(x1 - 2 * k, axisY + k, x1, axisY);
+          repeat(l, h, ax, stepX, (x) => line(x, axisY - k, x, axisY + k));
         }
         if (ax >= x0 && ax <= x1) {
-          line(ax, t, ax, b);
-          line(ax - k, y0 + 2 * k, ax, y0);
-          line(ax + k, y0 + 2 * k, ax, y0);
-          repeat(t, b, ay, stepY, (y) => line(ax - k, y, ax + k, y));
+          vertical(ax, t, b);
+          const tip = sheet.visible[0]?.top;
+          if (tip !== undefined) {
+            line(ax - k, tip + 2 * k, ax, tip);
+            line(ax + k, tip + 2 * k, ax, tip);
+          }
+          horizontal(ay, stepY, (y) => line(ax - k, y, ax + k, y));
         }
         stroke(1.8 * w);
       }
@@ -199,14 +238,9 @@ export function drawPattern(
 
     // Writing and study paper share the same baseline phase. Lines are
     // cropped at margins even if a side handle moves past the first row.
-    const start = oy + y0;
     const space = Math.min(7 * s, (x1 - x0) / 12);
     const col = x0 + (x1 - x0) * (p === "cornell" ? 0.3 : p === "exam" ? 0.86 : 0.5);
-    const fraction = p === "qa" ? 0.32 : p === "compare" ? 0.16 : 0.75;
-    const section = y0 + (y1 - y0) * fraction;
-    const divider = start + Math.round((section - start) / sy) * sy;
-    const split = divider > y0 && divider < y1;
-    const first = Math.max(t, y0 + Math.min(sy / 2, 6 * s));
+    const { divider, split } = sheet;
     const dash = Math.max(3.5 * w, Math.min(6 * s, sy / 5));
     if (p === "dotted" && dash * z >= 1.5) {
       ctx.lineCap = "round";
@@ -216,34 +250,38 @@ export function drawPattern(
     const range = (a: number, end: number, y: number) => {
       if (end > l && a < h) line(Math.max(l, a), y, Math.min(h, end), y);
     };
-    repeat(first, b, start, stepY, (y) => {
-      if (split && ["working", "cornell", "qa", "compare"].includes(p) && Math.abs(y - divider) < sy / 2)
-        return;
-      if (p === "exam") {
-        range(x0, col - space, y);
-      } else if (p === "compare") {
-        range(x0, col - space, y);
-        range(col + space, x1, y);
-      } else if (p === "cornell" && split && y < divider) {
-        range(col + space, x1, y);
-      } else if (p === "checklist") {
-        const box = Math.min(0.5 * sy, 17 * s, (x1 - x0) / 4);
-        if (y - box >= y0) {
+    for (const { top, bottom, origin } of sheet.rows) {
+      if (top > b || bottom < t) continue;
+      repeat(Math.max(t, top), Math.min(b, bottom), origin, stepY, (y) => {
+        if (!sheet.usable(y)) return;
+        if (p === "exam") {
+          range(x0, col - space, y);
+        } else if (p === "compare") {
+          range(x0, col - space, y);
+          range(col + space, x1, y);
+        } else if (p === "cornell" && split && y < divider) {
+          range(col + space, x1, y);
+        } else if (p === "checklist") {
+          const box = sheet.checkSize;
           ctx.rect(x0, y - box, box, box);
           range(x0 + box + space, x1, y);
+        } else {
+          range(x0, x1, y);
         }
-      } else if (p !== "working" || !split || y > divider) {
-        range(x0, x1, y);
-      }
-    });
+      });
+    }
     stroke(w, p === "dotted" || p === "checklist" ? 1 : 0.9);
     ctx.setLineDash([]);
-    if (p === "exam" || p === "compare") line(col, y0, col, y1);
+    if (p === "exam" || p === "compare") vertical(col, y0, y1);
     if (split) {
-      if (p === "cornell") line(col, y0, col, divider);
-      if (["cornell", "compare", "qa", "working"].includes(p)) line(x0, divider, x1, divider);
-      if (p === "qa") line(x0, y0, x0, divider);
-      if (p === "working") line(x0, divider, x0, y1);
+      if (p === "cornell") vertical(col, y0, divider);
+      if (
+        ["cornell", "compare", "qa", "working"].includes(p) &&
+        (sheet.title === null || divider > sheet.title)
+      )
+        line(x0, divider, x1, divider);
+      if (p === "qa") vertical(x0, y0, divider);
+      if (p === "working") vertical(x0, divider, y1);
     }
     stroke(1.8 * w);
   } finally {

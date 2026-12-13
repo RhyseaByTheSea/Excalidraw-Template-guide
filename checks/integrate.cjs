@@ -43,6 +43,22 @@ module.exports = async (p, run) => {
         setDesc() {
           return this;
         }
+        addButton(create) {
+          const button = this.host.ownerDocument.createElement("button");
+          this.host.append(button);
+          const api = {
+            setButtonText(t) {
+              button.textContent = t;
+              return api;
+            },
+            onClick(f) {
+              button.onclick = f;
+              return api;
+            },
+          };
+          create(api);
+          return this;
+        }
         addToggle(create) {
           this.add("checkbox", create);
         }

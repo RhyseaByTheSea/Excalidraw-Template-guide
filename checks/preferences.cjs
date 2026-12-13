@@ -14,7 +14,7 @@ require("./harness.cjs")((p) =>
         }
         return fields.map((f) => (f.type === "range" ? f.valueAsNumber : f.checked));
       }, values);
-    assert.deepEqual(await preferences([]), [true, true, true, 14, 500]);
+    assert.deepEqual(await preferences([]), [true, true, true, 14, 500, 16, 20, 24]);
     await p.evaluate(() => api.setActiveTool({ type: "freedraw" }));
     await wait();
     await drag(220, 240, 75, 43);
