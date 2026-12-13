@@ -1,0 +1,174 @@
+.stp-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  overflow: hidden;
+  --stp-bg: var(--background-primary, #fff);
+  --stp-fg: var(--text-normal, #26344c);
+  --stp-edge: var(--background-modifier-border, #d7dfeb);
+  --stp-accent: var(--interactive-accent, #4269dd);
+  color: var(--stp-fg);
+  font: 14px/1.4 var(--font-interface, system-ui, sans-serif);
+}
+.stp-layer [hidden] {
+  display: none !important;
+}
+.stp-layer.stp-placing {
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+.stp-paper,
+.stp-handles {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.stp-layer .stp-tool,
+.stp-layer .stp-grip {
+  pointer-events: auto;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  box-shadow: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  width: 42px;
+  height: 42px;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.stp-layer .stp-tool svg,
+.stp-layer .stp-grip svg {
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+}
+.stp-layer .stp-tool:hover {
+  background: var(--background-modifier-hover, #eef2fb);
+}
+.stp-layer .stp-tool[aria-pressed="true"],
+.stp-dock .stp-tool:first-child {
+  background: var(--stp-accent);
+  color: var(--text-on-accent, #fff);
+}
+.stp-strip,
+.stp-dock,
+.stp-hintbar,
+.stp-menu {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--stp-bg);
+  border: 1px solid var(--stp-edge);
+  border-radius: 15px;
+  box-shadow:
+    0 2px 5px #1628410f,
+    0 6px 23px #192a4524;
+  pointer-events: auto;
+  max-width: calc(100% - 16px);
+  box-sizing: border-box;
+  user-select: none;
+}
+.stp-strip {
+  z-index: 2;
+}
+.stp-strip.stp-wide,
+.stp-dock,
+.stp-hintbar {
+  flex-direction: row;
+  align-items: center;
+}
+.stp-dock {
+  right: 14px;
+  bottom: 84px;
+}
+.stp-hintbar {
+  left: 50%;
+  transform: translateX(-50%);
+  top: 16px;
+  padding-left: 16px;
+  white-space: nowrap;
+}
+.stp-menu {
+  position: relative;
+}
+.stp-menu .stp-tool {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 0 12px;
+  font-size: 14px;
+}
+.stp-popup {
+  position: absolute;
+  pointer-events: auto;
+  z-index: 4;
+  width: min(320px, calc(100% - 24px));
+}
+.stp-layer .stp-grip {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 38px;
+  height: 38px;
+  touch-action: none;
+  border-radius: 50%;
+}
+.stp-layer [data-grip="move"] {
+  touch-action: none;
+  cursor: grab;
+}
+.stp-layer .stp-corner::before,
+.stp-layer .stp-side::before,
+.stp-layer .stp-turn::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #4269dd;
+  box-shadow: 0 1px 4px #20305440;
+}
+.stp-layer .stp-side::before {
+  border-radius: 4px;
+  width: 12px;
+  height: 12px;
+  background: #4269dd;
+  border-color: #fff;
+}
+.stp-layer .stp-turn::before {
+  width: 30px;
+  height: 30px;
+}
+.stp-layer .stp-turn svg {
+  position: absolute;
+  color: #4269dd;
+}
+.stp-layer .stp-grip:hover {
+  background: #4269dd26;
+}
+.stp-layer:has(.stp-popup:not([hidden])) .stp-dock {
+  display: none;
+}
+@media (pointer: coarse) {
+  .stp-layer .stp-tool {
+    width: 44px;
+    height: 44px;
+  }
+  .stp-menu .stp-tool {
+    width: 100%;
+  }
+}

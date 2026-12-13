@@ -1,0 +1,84 @@
+import { Session } from "./session";
+declare const require: any;
+const { Plugin, Notice } = require("obsidian");
+
+class StudyTemplates extends Plugin {
+  prefs: any;
+  sessions = new Map<any, Session>();
+  hidden = false;
+  active = true;
+  async onload() {
+    this.prefs = { recent: [], favorites: [], presets: [], ...(await this.loadData()) };
+    this.addCommand({
+      id: "pick",
+      name: "Choose a study template",
+      callback: () => {
+        const s = this.current();
+        if (s) s.pick();
+        else new Notice("Open an editable Excalidraw drawing first.");
+      },
+    });
+    this.addCommand({ id: "toggle", name: "Show or hide all guides", callback: () => this.toggle() });
+    this.addCommand({
+      id: "select",
+      name: "Select template at pointer",
+      callback: () => this.current()?.selectAtPointer(),
+    });
+    const ws = this.app.workspace;
+    ws.onLayoutReady(() => {
+      if (!this.active) return;
+      this.sync();
+      for (const type of ["layout-change", "file-open", "active-leaf-change"])
+        this.registerEvent(ws.on(type, () => this.sync()));
+      // Excalidraw can mount asynchronously after Obsidian reports the file open.
+      this.registerInterval(window.setInterval(() => this.sync(), 1200));
+    });
+  }
+  current() {
+    return this.sessions.get(this.app.workspace.activeLeaf?.view);
+  }
+  toggle() {
+    this.hidden = !this.hidden;
+    for (const s of this.sessions.values()) s.visibility();
+  }
+  save = () => {
+    this.saveData(this.prefs).catch(() => new Notice("Study Templates could not save preferences."));
+  };
+  sync() {
+    const leaves = this.app.workspace.getLeavesOfType("excalidraw");
+    for (const [view, s] of this.sessions) {
+      if (
+        !leaves.some((l) => l.view === view) ||
+        view.excalidrawAPI !== s.api ||
+        view.file !== s.file ||
+        !s.root.isConnected ||
+        s.ea.destroyed
+      ) {
+        s.destroy();
+        this.sessions.delete(view);
+      }
+    }
+    for (const { view } of leaves) {
+      const api = view.excalidrawAPI;
+      if (!api || api.isDestroyed || this.sessions.has(view) || api.getAppState()?.isLoading) continue;
+      const content = view.contentEl || view.containerEl;
+      const canvas =
+        content?.querySelector("canvas.excalidraw__canvas.interactive") ||
+        content?.querySelector("canvas.excalidraw__canvas");
+      const root = canvas?.closest(".excalidraw");
+      const factory =
+        view.plugin?.ea ||
+        content?.ownerDocument.defaultView.ExcalidrawAutomate ||
+        (window as any).ExcalidrawAutomate;
+      if (!root || !factory?.getAPI) continue;
+      const ea = factory.getAPI(view);
+      this.sessions.set(view, new Session(this, view, root, api, ea));
+    }
+  }
+  onunload() {
+    this.active = false;
+    for (const s of this.sessions.values()) s.destroy();
+    this.sessions.clear();
+  }
+}
+export = StudyTemplates;

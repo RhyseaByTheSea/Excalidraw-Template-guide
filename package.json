@@ -1,0 +1,12 @@
+{
+  "name": "study-templates",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.cjs",
+    "test": "node build.cjs && node --test tests/*.cjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}
