@@ -140,6 +140,39 @@ export function segments(box: any, boxes: any[]): [Point, Point][] {
   return exposed(box, family).edges.map(({ from, to }) => [from, to]);
 }
 
+// An unmoved neighbour can gain or lose a visible segment when the length
+// of a shared edge changes. Repaint just those borders during insertion.
+export function changedSeams(boxes: any[], drafts: Map<string, any>) {
+  const result: any[] = [];
+  if (![...drafts.values()].some((b) => meta(b).showInternal === false)) return result;
+  const families = components(boxes);
+  for (const b of boxes) {
+    if (drafts.has(b.id) || meta(b).showInternal !== false) continue;
+    const family = families.get(b.id);
+    if (!family.some((peer) => drafts.has(peer.id))) continue;
+    const old = exposed(b, family).edges;
+    const next = exposed(
+      b,
+      family.map((peer) => drafts.get(peer.id) || peer),
+    ).edges;
+    if (
+      old.length !== next.length ||
+      old.some((e, i) => {
+        const p = next[i];
+        return (
+          e.side !== p.side ||
+          e.from.x !== p.from.x ||
+          e.from.y !== p.from.y ||
+          e.to.x !== p.to.x ||
+          e.to.y !== p.to.y
+        );
+      })
+    )
+      result.push(b);
+  }
+  return result;
+}
+
 function changed(e: any) {
   return {
     ...e,

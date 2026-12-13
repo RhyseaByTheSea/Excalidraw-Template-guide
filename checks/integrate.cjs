@@ -143,6 +143,19 @@ module.exports = async (p, run) => {
   const wait = () => p.waitForTimeout(130);
   const scene = () => p.evaluate(() => api.getSceneElements());
   const tap = async (name) => {
+    if (
+      [
+        "Study templates",
+        "Hide all guides",
+        "Show all guides",
+        "Space mode",
+        "Insert space",
+        "Drag toolbar",
+      ].includes(name) &&
+      (await p.locator(".stp-dock-launcher").isVisible())
+    ) {
+      await tap("Open template toolbar");
+    }
     await p
       .locator('[aria-label="' + name + '"]')
       .last()

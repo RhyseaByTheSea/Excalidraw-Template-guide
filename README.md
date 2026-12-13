@@ -1,6 +1,6 @@
-# Study Templates 0.4.0 for Obsidian Excalidraw
+# Study Templates 0.4.1 for Obsidian Excalidraw
 
-Open a gap between handwritten lines, continue a grid or make room for another answer. Study Templates brings writing guides, linked worksheets and a canvas-wide Insert Space tool to Obsidian Excalidraw.
+Insert space between handwritten lines, continue a grid or make room for another answer. Only the paper you work on grows. Nearby objects move just enough to clear its bottom edge.
 
 **[Download the plugin ZIP](https://github.com/RhyseaByTheSea/Excalidraw-Template-guide/raw/refs/heads/main/study-templates.zip)** · [Installable files](study-templates) · [TypeScript source](src)
 
@@ -11,47 +11,44 @@ This version targets the editor bundled with Obsidian Excalidraw 2.30.0. Start o
 1. Install and enable **Excalidraw** in Obsidian. The tested Excalidraw version requires Obsidian 1.8.7 or newer. Close Obsidian before copying files.
 2. Unzip the download. For a first install, copy the **study-templates** folder into your vault’s **.obsidian/plugins** folder. Use your custom configuration folder if applicable.
 3. For an upgrade, replace only `main.js`, `manifest.json` and `styles.css` inside `.obsidian/plugins/study-templates/`. **Keep your existing `data.json`** for presets, favourites and preferences.
-4. Reopen Obsidian, enable **Study Templates** in **Settings → Community plugins** and open an Excalidraw drawing in edit mode. Check that the version reads **0.4.0**.
+4. Reopen Obsidian, enable **Study Templates** in **Settings → Community plugins** and open an Excalidraw drawing in edit mode. Check that the version reads **0.4.1**.
 
 On iPad, you can install from a computer using the same synced vault. Check that your sync method includes the configuration folder and community plugins, then enable both plugins on the iPad. If Files hides this folder, use a computer or a file manager with hidden-folder access. Update every device that edits these drawings.
 
 Existing v0.1–v0.3 boxes keep their saved content links and appearance, with the new title line off. Opening an older drawing leaves the ink intact. New installations enable **Link contents on creation**, **Split strokes at template edges** and **Magnetic snapping**. Settings you previously turned off stay off.
 
-## Insert space anywhere
+## Insert space inside one template
 
-Tap the **vertical arrows** beside **Study templates**. Drag down from the gap between two lines with a Pencil, finger or mouse. The dashed line shows where the gap starts. The moving line and blue preview show the proposed result. Drag back to reduce the gap or hold near the screen edge to scroll. Release to insert and return to your drawing tool. Press Escape or use **Cancel insertion** to disarm the tool.
+1. Tap the floating template icon to open the toolbar. Tap the vertical arrows for **Insert space** or use the small arrow to choose **Empty space** or **Ruled space**. The tool remembers your choice.
+2. Start between two lines inside the box. An explicitly selected template takes priority if you start inside it. Otherwise the frontmost template under the pointer is used. Starting on bare canvas leaves the drawing unchanged.
+3. Drag towards the bottom of that paper with a Pencil, finger or mouse. The dashed line marks the insertion point and the shaded strip shows the new space. The preview shows which items will move. Drag back to reduce the gap or hold near the screen edge to scroll.
+4. Release to commit one undoable change and return to your drawing tool. Escape, **Cancel insertion** or an interruption cancels the preview.
 
-The small arrow beside **Insert space** opens the mode picker. Choosing a mode arms the next drag. The main button remembers the last choice.
+**Empty space** gives you a continuous gap for sketches and working. **Ruled space** adds complete repeats in the selected template's own style. Isometric dots use pairs of rows to preserve the stagger. Blank paper uses free spacing. The top edge, width and orientation stay fixed. A rotated template expands perpendicular to its title edge.
 
-| Mode | What happens |
-| --- | --- |
-| **Empty space** (initial setting) | Drag any distance to open a clear strip for diagrams or working. |
-| **Ruled space** | Drag in whole rows to continue the paper’s pattern. The measurement shows how many intervals will be added. |
+### What moves
 
-A drag beginning on bare canvas uses the nearest writing paper crossed by the boundary for ruled spacing. With no writing reference, the gap is continuous. A crossed box continues its own pattern if the inserted distance fits a whole number of repeats. For instance, three 32-unit lines fit four 24-unit squares. Two 32-unit lines leave an empty strip in that grid to keep the existing squares aligned. Isometric dots use two rows per repeat.
+- Handwriting moves with its original guide. If a descender crosses the boundary, the preview can shift the insertion point above that row. The plugin infers rows from guide positions, stroke bounds and nearby marks. Check the preview for unusual writing or dense annotations.
+- Fully enclosed unlinked writing moves with the paper for this operation and stays unlinked. Insertion preserves existing stroke samples and pressure. It never cuts strokes again. Already separate pieces across a template boundary remain independent.
+- Neighbours, family members and off-screen notes stay put until there is an actual obstruction. For example, adding 50 units above a 30-unit gap pushes the object below by 20. Another 12-unit gap leaves only 8 units of movement for the next object. There is no snapping allowance.
+- An obstructing template moves with its contents and descendants. Groups and bound objects move together. An inner box that outgrows its containing box detaches, keeping its contents. The parent stays the same size.
+- A lock limits expansion to the remaining clearance. The highlighted limit shows what you can safely insert, rounded down to full intervals in Ruled mode. A lock on the selected paper or an item that must move immediately prevents insertion. Changes from another editor during a drag cancel it.
+- **Undo once** to restore the paper, its contents, any displaced objects and parent links. You can insert again inside earlier gaps. Existing v0.4.0 insertions are retained. Upgrading does not undo earlier edits.
 
-**This affects the entire Excalidraw drawing**, including off-screen notes and unrelated sections. It leaves Markdown outside the drawing alone. Each crossed box grows automatically. Its top edge stays put, and its bottom moves down. Lower boxes carry their ink with them. Each paper uses its own downward direction, so differently rotated family members can separate while staying linked. Loose canvas notes move vertically. A crossing shape or group moves as a whole.
-
-### Keep handwriting with its line
-
-The plugin uses writing guides, stroke bounds and neighbouring marks to identify handwriting rows. If a descending letter crosses the boundary, the preview can move the boundary above its row. Check the dashed line and the blue preview before releasing, especially with unusual lettering, dense annotations or diagrams that resemble handwriting. Older drawings have no explicit word or baseline labels, so these associations are inferred.
-
-- Insertion moves native objects without scaling, splitting or relinking them. Unlinked notes move as part of the canvas-wide operation and remain unlinked.
-- If a lock or a conflicting connection prevents a safe move, the insertion stops and highlights the affected object. Unlock it or choose another boundary. A drawing change during the drag cancels the preview.
-- **Undo once** to reverse the entire insertion, including changes to all boxes and ink. Redo restores it. You can insert again above, below or inside earlier gaps.
-- The drawing stores the inserted regions. Duplicating a worksheet preserves them. Saving a style preset omits the gaps. Use v0.4.0 or later on every device to render expanded paper correctly.
+Collision checks use rotated object geometry and sampled pen paths with their nominal stroke widths. Pressure-dependent brush edges, smoothed curves and hand-drawn outlines can differ slightly from those bounds. Existing overlaps are preserved.
 
 ## Toolbar and template controls
 
-- **Move the toolbar** by dragging the grip or the template button at least eight screen pixels. The position is saved relative to the available pane. Restore the original location under **Settings → Study Templates → Reset toolbar position**.
-- **Zoom to template** by holding inside a box for half a second and tapping the scan icon. The first press fits the whole box. The next fills the available width starting at the top. Press again to return to whole-box view. Zooming leaves the drawing and its undo history unchanged.
+- **Open the toolbar** by tapping its single icon. It folds away after a completed or cancelled action. Tap the grip to fold it manually.
+- **Move the toolbar** by dragging the collapsed icon, grip or template button at least eight screen pixels. The position is saved relative to the available pane. Restore the original location under **Settings → Study Templates → Reset toolbar position**.
+- **Zoom to template** by holding inside a box for half a second and tapping the scan icon. The first press fits the whole box. The next fills the available width starting at the top. Press again to return to whole-box view. The fit allows eight pixels around the usable editor area. A tall page in landscape can still leave space at the sides in whole-page view. The editing strip folds down to a zoom toggle and **Show template controls**. Zooming leaves the drawing and its undo history unchanged.
 - **Title line** adds a bold guide across the first writing area of a new box. Toggle the heading icon or use **Guide settings → Title line**. Turning it off restores the ordinary pattern in that area. Any handwritten title stays where you put it and remains visible in exports.
 - **Add adjacent box** is available directly in the selected box’s controls and in **Guide settings** and **More actions**.
 - **Opacity** appears near the top of Guide settings. The defaults for new templates are 16% for writing and square grids, 20% for graph paper and 24% for dots. Adjust each category in **Settings → Study Templates**. Existing boxes and saved opacity values stay as they were.
 
 ## Put paper behind your work
 
-1. Open **Study templates** near the lower right of the drawing. Tap the **four-corner icon beside the favourite star** on any pattern or saved preset. This creates a box behind everything already on the canvas, including other templates.
+1. Tap the floating icon near the lower right of the drawing and choose **Study templates**. Tap the **four-corner icon beside the favourite star** on any pattern or saved preset. This creates a box behind everything already on the canvas, including other templates.
 2. The paper fits the visible drawing pane at your current pan and zoom, leaving room for the editor controls. It stays at those scene coordinates when you pan or zoom. To draw an arbitrary size, tap the pattern name instead and drag diagonally.
 3. Hold one finger still inside a template for **half a second**. A ring shows progress. Moving, panning or adding another finger cancels selection. Pencil input continues to use the active drawing tool. With a mouse, hover for the strip or click with the selection tool.
 4. Choose **More actions → Layers**. The list runs from front to back. Tap any row to reach a covered template, then choose **Bring forward**, **Send backward**, **Bring to front** or **Send to back**. These controls change the order among templates without moving the handwriting.
@@ -133,9 +130,10 @@ node checks/borders.cjs
 node checks/hold.cjs
 node checks/controls.cjs
 node checks/space.cjs
+node checks/collisions.cjs
 node checks/worksheet.cjs
 ```
 
-The v0.4.0 tests cover stroke and guide alignment, repeated and nested expansion, rotations, undo, locks, exports, saved regions, viewport changes and touch and stylus input. Gesture checks use Gesture Control 0.3.0 when supplied. The checks run the bundled React editor in an isolated browser with in-memory drawings. They substitute the Obsidian workspace, settings and element factories. No third-party editor or gesture bundle is included.
+The v0.4.1 tests cover local insertion, collision chains, drag reversal, rigid movement, stroke alignment, nested expansion, rotations, undo, partial lock limits, exports, saved regions, toolbar folding, measured zoom margins and touch and stylus input. Gesture checks also support Gesture Control 0.3.0 and 0.3.2. The checks run the bundled React editor in an isolated browser with in-memory drawings. They substitute the Obsidian workspace, settings and element factories. No third-party editor or gesture bundle is included.
 
 **On-device checks still needed** include Pencil pressure and palm rejection, long-drag scrolling, the spacing preview on a dense worksheet, hold timing alongside Gesture Control, two-finger navigation, snap sensitivity, split-screen placement, native clipboard images, note previews and reopening a synced drawing on another device.

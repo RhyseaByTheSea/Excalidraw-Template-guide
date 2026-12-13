@@ -1,6 +1,14 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { styled, logical, colourOf, reconcile, inherit, segments } = require("../build/borders.js");
+const {
+  styled,
+  logical,
+  colourOf,
+  reconcile,
+  inherit,
+  segments,
+  changedSeams,
+} = require("../build/borders.js");
 const { Layout } = require("../build/layout.js");
 const { meta } = require("../build/scene.js");
 const { adjacent } = require("../build/spatial.js");
@@ -30,6 +38,15 @@ const box = (id, x, peers = [], more = {}) => ({
   ...more,
 });
 const pair = () => [box("a", 0, ["b"]), box("b", 100, ["a"])];
+test("insertion repaints only stationary neighbours whose exposed border actually changes", () => {
+  const [a, b] = pair();
+  const grown = new Map([[a.id, { ...a, height: 160 }]]);
+  assert.deepEqual(changedSeams([a, b], grown), []);
+  const taller = { ...b, height: 230 };
+  assert.deepEqual(changedSeams([a, taller], grown), [taller]);
+  assert.deepEqual(changedSeams([a, taller, box("free", -100, [], { height: 230 })], grown), [taller]);
+  assert.equal(taller.height, 230);
+});
 const lines = (scene) => scene.filter((e) => e.customData?.studyBorder && !e.isDeleted);
 const get = (scene, id) => scene.find((e) => e.id === id);
 function factory() {

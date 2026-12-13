@@ -1,9 +1,9 @@
 {
   "id": "study-templates",
   "name": "Study Templates",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "minAppVersion": "1.8.0",
-  "description": "Create writing and diagram templates, link worksheets and insert space in Obsidian Excalidraw.",
+  "description": "Create linked worksheets, fit templates to your screen and insert space inside individual Excalidraw templates.",
   "author": "Study Templates",
   "isDesktopOnly": false
 }

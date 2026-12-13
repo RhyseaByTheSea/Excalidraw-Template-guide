@@ -1,17 +1,15 @@
-import { local, world } from "./geometry";
+import { contains, local, world } from "./geometry";
 import { topAt } from "./layers";
 import { isBox, meta, own, patch } from "./scene";
 import { insertRegion, nearbyRows, pitch, repeatPitch, titleY, writing } from "./patterns";
-import { Point, add, axes, direction, dot, EPS, mul, span, surrounds } from "./spatial";
+import { Point, axes, direction, dot, EPS, mul, surrounds } from "./spatial";
+import { PushChain, Unit, Obstruction } from "./push";
 
 type Mode = "empty" | "ruled";
-type Problem = { message: string; element: any };
 type Paper = {
   box: any;
   down: Point;
-  rows: Map<number, { top: number; bottom: number }>;
-  seam?: number;
-  move?: boolean;
+  rows: Map<number | string, { top: number; bottom: number }>;
 };
 type Item = {
   e: any;
@@ -22,40 +20,7 @@ type Item = {
   right: number;
   baseline?: number;
 };
-type Action = { e: any; axis: Point; seam?: number };
-const south = { x: 0, y: 1 };
-const same = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y) < EPS;
 const across = (n: Point) => ({ x: n.y, y: -n.x });
-
-// A line crossing a tilted rectangle has a finite segment inside the box.
-// Use its midpoint, rather than a corner or the axis-aligned bounding box.
-function intersection(box: any, axis: Point, start: Point) {
-  const p = local(box, start);
-  const [u, v] = axes(box),
-    tangent = across(axis);
-  const dx = dot(tangent, u),
-    dy = dot(tangent, v);
-  let lo = -Infinity,
-    hi = Infinity;
-  for (const [at, dir, size] of [
-    [p.x, dx, box.width],
-    [p.y, dy, box.height],
-  ]) {
-    if (Math.abs(dir) < EPS) {
-      if (at < -EPS || at > size + EPS) return null;
-    } else {
-      const a = -at / dir,
-        b = (size - at) / dir;
-      lo = Math.max(lo, Math.min(a, b));
-      hi = Math.min(hi, Math.max(a, b));
-    }
-  }
-  if (hi - lo < EPS) return null;
-  return {
-    seam: Math.max(0, Math.min(box.height, p.y + (dy * (lo + hi)) / 2)),
-    distance: Math.max(lo, 0, -hi),
-  };
-}
 
 // Native paths rotate around the bounds midpoint, which may be anywhere
 // relative to their first sample. Never rewrite or normalise the samples.
@@ -78,7 +43,6 @@ function measure(e: any, axis: Point, owner: Paper | undefined, at: Paper[]) {
     y = (t + b) / 2;
   }
   const pivot = { x: e.x + x, y: e.y + y };
-  const endpoint = ([a, h]: number[]) => add(pivot, add(mul(u, a - x), mul(v, h - y)));
   const bounds = (paper?: Paper) => {
     const n = paper?.down || axis,
       t = across(n);
@@ -113,9 +77,10 @@ function measure(e: any, axis: Point, owner: Paper | undefined, at: Paper[]) {
       top = center.y - h;
       bottom = center.y + h;
     }
-    return { e, paper, left, right, top, bottom };
+    const pad = e.type === "text" || e.type === "image" || isBox(e) ? 0 : (e.strokeWidth || 0) / 2;
+    return { e, paper, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad };
   };
-  // Unlinked handwriting still follows the paper under it during a canvas
+  // Unlinked handwriting follows the frontmost enclosing paper during a local
   // insertion. This is geometric inclusion, never a change to its ownership.
   let item: Item;
   if (owner) item = bounds(owner);
@@ -131,17 +96,13 @@ function measure(e: any, axis: Point, owner: Paper | undefined, at: Paper[]) {
     }
     item ??= bounds();
   }
-  const pad = e.type === "text" || e.type === "image" ? 0 : (e.strokeWidth || 0) / 2;
-  item.top -= pad;
-  item.bottom += pad;
-  return { item, endpoint };
+  return item;
 }
 
-// Keep each group, frame, binding graph and continuous split stroke rigid.
+// Keep each group, frame, binding graph rigid.
 class Components {
   private parents = new Map<string, string>();
   private groups = new Map<string, string>();
-  private tips = new Map<string, string>();
   root(id: string): string {
     let p = id;
     while (this.parents.has(p)) p = this.parents.get(p);
@@ -162,12 +123,6 @@ class Components {
     for (const ref of e.boundElements || []) this.connect(e.id, ref.id);
     for (const ref of [e.frameId, e.containerId, e.startBinding?.elementId, e.endBinding?.elementId])
       this.connect(e.id, ref);
-  }
-  touch(e: any, pt: Point) {
-    // The splitter preserves the native seed and the exact shared sample.
-    const key = [e.seed, Math.round(pt.x * 1e5), Math.round(pt.y * 1e5)].join("/");
-    this.connect(e.id, this.tips.get(key));
-    this.tips.set(key, e.id);
   }
 }
 
@@ -253,193 +208,202 @@ function protect(p: Paper, seam: number) {
   return seam;
 }
 
-/** An immutable drag snapshot. Only preview() runs on pointer movement.
- * Scene.commit consumes the returned changes with no capture/split targets. */
+function lock(e: any): Obstruction | undefined {
+  // Linked rectangles have a native edit guard. Only a user lock should stop
+  // a plugin transform, including one arriving through a chain of collisions.
+  const g = meta(e);
+  if (isBox(e)) {
+    if (g.positionLocked || (e.locked && !g.linked && !g.parent && !g.peers?.length))
+      return { message: "Unlock this template before inserting more space.", element: e };
+  } else if (e.locked) return { message: "Unlock this item before inserting more space.", element: e };
+}
+const conflict = (element: any): Obstruction => ({
+  element,
+  message: "This would separate connected artwork. Choose a different boundary.",
+});
+type Result = { distance: number; changes: any[]; limit?: Obstruction };
+
+/** Resolve ownership and row associations once at pointer-down. Every frame
+ * and the final commit reuse this scene, even after reversing a drag. */
 export class Expansion {
-  axis: Point;
+  axis: Point = { x: 0, y: 1 };
   boundary: Point;
+  target?: any;
   step = 0;
-  // Expose local cuts to draw a truthful preview when several different
-  // paper orientations or protected rows intersect the same gesture.
-  readonly cuts = new Map<string, number>();
-  issue?: Problem;
-  private actions: Action[] = [];
-  private nesting: [any, any][] = [];
-  private blocker?: Problem;
+  seam = 0;
+  issue?: Obstruction;
+  private chain?: PushChain;
+  private boxes = new Map<string, any>();
 
   constructor(
     all: any[],
     start: Point,
     private mode: Mode,
+    selected?: string,
   ) {
+    this.boundary = start;
     const live = all.filter((e) => !e.isDeleted && !e.customData?.studyBorder);
     const boxes = live.filter(isBox).map(own);
-    const primary = topAt(boxes, start);
-    this.axis = primary ? direction(primary, "s") : south;
-    this.boundary = start;
+    for (const box of boxes) this.boxes.set(box.id, box);
+    const picked = this.boxes.get(selected);
+    const target = picked && contains(picked, start) ? picked : topAt(boxes, start);
+    if (!target) return;
+    this.target = target;
+    const cut = local(target, start);
+    this.seam = cut.y;
+    this.axis = direction(target, "s");
+    if (this.mode === "ruled") this.step = repeatPitch(meta(target));
+    this.issue = lock(target);
+    if (this.issue) return;
+
     const papers: Paper[] = boxes.map((box) => ({ box, down: direction(box, "s"), rows: new Map() }));
-    const paperById = new Map(papers.map((p) => [p.box.id, p]));
+    const primary = papers.find((p) => p.box === target);
     const owners = new Map<string, Paper>();
-    const buckets = new Map<Paper, Item[]>();
+    const ancestors = new Set<string>();
+    const localBoxes = new Set<string>([target.id]);
+    const children = new Map<string, string[]>();
     for (const p of papers) {
       const g = meta(p.box);
-      buckets.set(p, []);
       if (g.linked) for (const id of g.ids) owners.set(id, p);
-      const parent = paperById.get(g.parent);
-      if (parent && !same(parent.down, p.down) && surrounds(parent.box, p.box))
-        this.nesting.push([parent.box, p.box]);
+      if (surrounds(p.box, target)) ancestors.add(p.box.id);
+      if (g.parent && meta(this.boxes.get(g.parent))?.linked) {
+        if (!children.has(g.parent)) children.set(g.parent, []);
+        children.get(g.parent).push(p.box.id);
+      }
     }
-    const components = new Components(),
-      items: Item[] = [];
+    for (const id of localBoxes) for (const child of children.get(id) || []) localBoxes.add(child);
+
+    const components = new Components();
+    const inside: Item[] = [];
+    const surfaces = new Set<string>();
+    const foreign = new Set<string>();
+    for (const e of live) components.record(e);
+    // Nesting carries a subtree, while peer links are intentionally absent
+    // from this graph. A neighbour only moves on contact.
+    for (const b of boxes) {
+      if (b === target || ancestors.has(b.id)) continue;
+      const parent = this.boxes.get(meta(b).parent);
+      if (!localBoxes.has(b.id)) foreign.add(b.id);
+      if (parent && meta(parent).linked && !ancestors.has(parent.id) && parent !== target) {
+        components.connect(b.id, parent.id);
+        if (surrounds(parent, b)) continue;
+      }
+      surfaces.add(b.id);
+      if (parent === target && localBoxes.has(b.id)) {
+        const child = measure(b, this.axis, primary, []);
+        // A nested worksheet is a rigid item. Keep its top edge above
+        // the gap or move the entire child together with its contents.
+        inside.push(child);
+        primary.rows.set(b.id, { top: child.top, bottom: child.bottom });
+      }
+    }
     for (const e of live) {
-      components.record(e);
       if (isBox(e)) continue;
-      const { item, endpoint } = measure(e, this.axis, owners.get(e.id), papers);
-      if (e.type === "freedraw" && e.points?.length) {
-        components.touch(e, endpoint(e.points[0]));
-        components.touch(e, endpoint(e.points[e.points.length - 1]));
-      }
-      if (item.paper) buckets.get(item.paper).push(item);
-      items.push(item);
-    }
-    let reference = paperById.get(primary?.id);
-    if (!reference) {
-      let best = Infinity;
-      for (const p of papers) {
-        if (!writing(meta(p.box))) continue;
-        const cross = intersection(p.box, this.axis, start);
-        if (cross && cross.distance <= best) {
-          best = cross.distance;
-          reference = p;
-        }
-      }
-    }
-    if (this.mode === "ruled" && reference) this.step = repeatPitch(meta(reference.box));
-    if (reference && same(this.axis, reference.down)) {
-      associate(reference, buckets.get(reference), components);
-      const cut = local(reference.box, start);
-      this.boundary = world(reference.box, { ...cut, y: protect(reference, cut.y) });
-    }
-    const line = dot(this.axis, this.boundary);
-    for (const p of papers) {
-      const range = span(p.box, this.axis);
-      if (p.box !== primary && range.lo >= line - EPS) {
-        p.move = true;
-        continue;
-      }
-      if (p.box !== primary && range.hi <= line + EPS) continue;
-      const cut = intersection(p.box, this.axis, this.boundary);
-      if (!cut) continue;
-      if (p !== reference || !same(this.axis, p.down)) associate(p, buckets.get(p), components);
-      p.seam = protect(p, cut.seam);
-      this.cuts.set(p.box.id, p.seam);
-    }
-    this.plan(items, papers, components, line);
-    this.issue = this.blocker;
-  }
-
-  private plan(items: Item[], papers: Paper[], components: Components, line: number) {
-    const groups = new Map<string, Item[]>();
-    for (const item of items) {
-      const k = components.root(item.e.id);
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(item);
-    }
-    const incompatible = (element: any) => {
-      this.blocker = {
-        message: "This would separate connected artwork. Choose a different boundary.",
-        element,
-      };
-    };
-    const rigidPapers = new Map<string, Paper[]>();
-    for (const p of papers) {
-      const k = components.root(p.box.id);
-      if (!rigidPapers.has(k)) rigidPapers.set(k, []);
-      rigidPapers.get(k).push(p);
-      const b = p.box,
-        g = meta(b);
-      if (!p.move && p.seam === undefined) continue;
-      if (g.positionLocked || (b.locked && !g.linked && !g.parent && !g.peers?.length)) {
-        this.blocker = { message: "Unlock this template before inserting space.", element: b };
-        return;
-      }
-      this.actions.push({ e: b, axis: p.down, seam: p.seam });
-    }
-    for (const [k, boxes] of rigidPapers) {
-      if (boxes.length < 2 && !groups.has(k)) continue;
-      const first = boxes[0];
+      const item = measure(e, this.axis, owners.get(e.id), papers);
+      const box = item.paper?.box;
+      if (box === target) inside.push(item);
+      else if (box && !ancestors.has(box.id)) components.connect(e.id, box.id);
+      // A template's own surface shields its contents. Include protruding
+      // ink separately, since it can make contact before the border does.
       if (
-        boxes.some(
-          (p) => p.seam !== undefined || p.move !== first.move || (p.move && !same(p.down, first.down)),
-        )
-      ) {
-        incompatible(first.box);
+        !box ||
+        ancestors.has(box.id) ||
+        item.left < -EPS ||
+        item.right > box.width + EPS ||
+        item.top < -EPS ||
+        item.bottom > box.height + EPS
+      )
+        surfaces.add(e.id);
+    }
+
+    associate(primary, inside, components);
+    this.seam = protect(primary, cut.y);
+    this.boundary = world(target, { x: cut.x, y: this.seam });
+    const internal = new Set<string>(),
+      moving = new Set<string>();
+    for (const item of inside) {
+      const root = components.root(item.e.id);
+      internal.add(root);
+      if (item.bottom > this.seam + EPS || item.baseline >= this.seam) moving.add(root);
+    }
+
+    const source: Unit = { records: [], surfaces: [target] };
+    const others = new Map<string, Unit>();
+    const selectedRoot = components.root(target.id);
+    for (const record of live) {
+      const e = this.boxes.get(record.id) || record;
+      if (e === target) continue;
+      const root = components.root(e.id);
+      if (root === selectedRoot) {
+        this.issue = conflict(e);
         return;
       }
-    }
-    const moves = (i: Item) =>
-      !i.paper
-        ? i.bottom > line + EPS
-        : i.paper.move ||
-          (i.paper.seam !== undefined && (i.bottom > i.paper.seam + EPS || i.baseline >= i.paper.seam));
-    for (const [k, members] of groups) {
-      const rigid = rigidPapers.get(k)?.[0];
-      if (!rigid?.move && !members.some(moves)) continue;
-      const axis = rigid?.down || members[0].paper?.down || south;
-      for (const i of members) {
-        const { e, paper } = i;
-        if (e.locked) {
-          this.blocker = { message: "Unlock this item before inserting space.", element: e };
-          return;
-        }
-        if (
-          !same(axis, paper?.down || south) ||
-          (rigid && !rigid.move) ||
-          (paper && !moves(i) && (i.baseline !== undefined || paper.seam === undefined))
-        ) {
-          incompatible(e);
-          return;
-        }
-        this.actions.push({ e, axis });
-      }
-    }
-  }
-
-  preview(
-    rawDistance: number,
-    visible?: (e: any, dx: number, dy: number) => boolean,
-  ): { changes: any[]; distance: number } {
-    this.issue = this.blocker;
-    const raw = Number.isFinite(rawDistance) ? Math.max(0, rawDistance) : 0;
-    const distance = this.step ? Math.round(raw / this.step + 1e-10) * this.step : raw;
-    if (distance <= EPS || this.issue) return { changes: [], distance };
-    const changes: any[] = [];
-    for (const { e, axis, seam } of this.actions) {
-      const dx = axis.x * distance,
-        dy = axis.y * distance;
-      if (seam === undefined) {
-        // Visibility is a preview optimisation only. Validation always covers
-        // the full drawing, and the final, unfiltered pass includes every item.
-        if (!visible || isBox(e) || visible(e, dx, dy)) changes.push({ ...e, x: e.x + dx, y: e.y + dy });
+      if (ancestors.has(e.id)) continue;
+      if (internal.has(root)) {
+        if (!moving.has(root)) continue;
+        this.issue = lock(e) || (foreign.has(e.id) ? conflict(e) : undefined);
+        if (this.issue) return;
+        source.records.push(e);
+        if (surfaces.has(e.id) && !localBoxes.has(e.id)) source.surfaces.push(e);
         continue;
       }
-      // Native coordinates are the unrotated rectangle's top-left. Moving
-      // its centre by half the growth preserves its actual rotated top edge.
-      const grown = { ...e, x: e.x + dx / 2, y: e.y + (dy - distance) / 2, height: e.height + distance };
-      changes.push(patch(grown, insertRegion(e, seam, distance, this.step ? this.mode : "empty")));
+      let unit = others.get(root);
+      if (!unit) {
+        unit = { records: [], surfaces: [] };
+        others.set(root, unit);
+      }
+      unit.records.push(e);
+      if (surfaces.has(e.id)) unit.surfaces.push(e);
+      unit.lock ??= lock(e);
     }
-    if (this.nesting.length) {
-      const next = new Map(changes.filter(isBox).map((e) => [e.id, e]));
-      for (const [parent, child] of this.nesting) {
-        if (!surrounds(next.get(parent.id) || parent, next.get(child.id) || child)) {
-          this.issue = {
-            message: "This would push a rotated template out of its parent. Insert less space.",
-            element: child,
-          };
-          return { changes: [], distance };
-        }
+    this.chain = new PushChain(source, Array.from(others.values()), this.axis);
+  }
+
+  preview(rawDistance: number, visible?: (e: any, dx: number, dy: number) => boolean): Result {
+    const raw = Number.isFinite(rawDistance) ? Math.max(0, rawDistance) : 0;
+    const request = this.step ? Math.round(raw / this.step + 1e-10) * this.step : raw;
+    if (!this.chain || request <= EPS) return { distance: 0, changes: [] };
+    const { distance, limit, moving } = this.chain.resolve(request, this.step);
+    if (distance <= EPS) return { distance: 0, changes: [], limit };
+    const b = this.target,
+      delta = mul(this.axis, distance);
+    // Moving the centre by half the growth keeps the rotated top edge fixed.
+    const grown = {
+      ...b,
+      x: b.x + delta.x / 2,
+      y: b.y + (delta.y - distance) / 2,
+      height: b.height + distance,
+    };
+    const changes = [patch(grown, insertRegion(b, this.seam, distance, this.step ? this.mode : "empty"))];
+    const moved = new Map<string, any>([[b.id, changes[0]]]);
+    for (const { unit, at } of moving) {
+      if (distance <= at + EPS) break;
+      const shift = mul(this.axis, distance - at);
+      for (const e of unit.records) {
+        if (visible && !isBox(e) && !visible(e, shift.x, shift.y)) continue;
+        const next = { ...e, x: e.x + shift.x, y: e.y + shift.y };
+        changes.push(next);
+        if (isBox(e)) moved.set(e.id, next);
       }
     }
-    return { changes, distance };
+    // Only clear containment that this gesture broke. Never adopt unrelated
+    // artwork or resize an ancestor merely because the boundary passed it.
+    for (let i = 0; i < changes.length; i++) {
+      const child = changes[i],
+        g = meta(child);
+      if (!g?.parent) continue;
+      const parent = this.boxes.get(g.parent);
+      if (
+        parent &&
+        surrounds(parent, this.boxes.get(child.id)) &&
+        !surrounds(moved.get(parent.id) || parent, child)
+      ) {
+        changes[i] = patch(
+          { ...child, locked: !!(g.linked || g.positionLocked || g.peers?.length) },
+          { parent: null },
+        );
+      }
+    }
+    return { changes, distance, limit };
   }
 }

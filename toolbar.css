@@ -4,6 +4,7 @@
   overflow: visible;
 }
 .stp-layer .stp-dock .stp-dock-create,
+.stp-layer .stp-dock .stp-dock-launcher,
 .stp-layer .stp-dock .stp-dock-grip {
   touch-action: none;
   -webkit-touch-callout: none;
@@ -19,4 +20,22 @@
 }
 .stp-layer .stp-dock-moving .stp-tool {
   cursor: grabbing;
+}
+.stp-layer .stp-dock.stp-collapsed > :not(.stp-dock-launcher),
+.stp-layer .stp-dock:not(.stp-collapsed) > .stp-dock-launcher {
+  display: none;
+}
+.stp-layer .stp-dock .stp-dock-launcher {
+  background: var(--stp-accent);
+  color: var(--text-on-accent, #fff);
+}
+.stp-layer .stp-strip:not(.stp-zoomed) > .stp-zoom-edit,
+.stp-layer .stp-strip.stp-zoomed > :not(.stp-zoom-edit):not(.stp-zoom-toggle) {
+  display: none;
+}
+.stp-layer .stp-strip.stp-zoomed:not([hidden]) {
+  display: flex;
+  flex-direction: row;
+  max-width: calc(100% - 16px);
+  gap: 2px;
 }

@@ -1,4 +1,4 @@
-import { Dock, zoomPaper } from "./toolbar";
+import { Dock, zoomPaper, tucked, showEditing, zoomInsets } from "./toolbar";
 import { SpaceTool } from "./space";
 import { Hold } from "./hold";
 import { logical } from "./borders";
@@ -145,6 +145,9 @@ export class Session {
     tool("move", "Drag to move", "move", () => {});
     this.tools.move.dataset.grip = "move";
     tool("zoom", "Zoom to template", "scan", (b) => zoomPaper(this, b));
+    this.tools.zoom.classList.add("stp-zoom-toggle");
+    tool("editPaper", "Show template controls", "square-pen", () => showEditing(this));
+    this.tools.editPaper.classList.add("stp-zoom-edit");
     tool("adjacent", "Add adjacent box", "panel-right-open", (b) => this.directions(b));
     tool("title", "Title line", "heading-1", (b) =>
       this.scene.commit([patch(b, { titleEnabled: !meta(b).titleEnabled })]),
@@ -183,10 +186,14 @@ export class Session {
     tool("more", "More actions", "ellipsis", (b) => this.more(b));
     this.tools.border.classList.add("stp-border-button");
     this.dock = div(this.layer, "dock");
-    const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => {});
+    const launcher = button(this.dock, "Open template toolbar", "panels-top-left", () =>
+      this.toolbar.expand(),
+    );
+    const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => this.toolbar.collapse());
+    grip.title = "Drag to move · Tap to collapse";
     const create = button(this.dock, "Study templates", "panels-top-left", () => this.pick());
     this.space = new SpaceTool(this);
-    this.toolbar = new Dock(this, grip, create);
+    this.toolbar = new Dock(this, grip, create, launcher);
     this.eye = button(this.dock, "Hide all guides", "eye", () => this.plugin.toggle());
     this.hint = div(this.layer, "hintbar");
     this.hint.hidden = true;
@@ -217,7 +224,10 @@ export class Session {
       root,
       "keydown",
       (e: KeyboardEvent) => {
-        if (e.key === "Escape" && (this.selected || this.armed || this.panelType || this.drag)) {
+        if (
+          e.key === "Escape" &&
+          (this.selected || this.armed || this.panelType || this.drag || !this.toolbar.collapsed)
+        ) {
           this.reset();
           e.stopPropagation();
         }
@@ -249,10 +259,14 @@ export class Session {
     listen(this.layer, "lostpointercapture", (e: PointerEvent) => this.space.cancelPointer(e));
     listen(this.win, "pagehide", () => {
       this.space.reset();
+      this.toolbar.collapse();
       this.flush();
     });
     listen(this.root.ownerDocument, "visibilitychange", () => {
-      if (this.root.ownerDocument.hidden) this.space.reset();
+      if (this.root.ownerDocument.hidden) {
+        this.space.reset();
+        this.toolbar.collapse();
+      }
       this.flush();
     });
     const observer = new (this.win as any).ResizeObserver(() => this.refresh());
@@ -359,7 +373,10 @@ export class Session {
     const w = this.layer.clientWidth,
       h = this.layer.clientHeight;
     this.bar.hidden = !!this.linkFrom || !b || !!this.panelType || !!this.drag || !!this.armed;
+    const compact = tucked(this);
+    this.bar.classList.toggle("stp-zoomed", compact);
     this.handles.hidden =
+      compact ||
       !!this.linkFrom ||
       !b ||
       !this.selected ||
@@ -383,7 +400,7 @@ export class Session {
       this.canvas,
       s,
       this.boxes,
-      id,
+      compact ? "" : id,
       this.preview,
       this.plugin.hidden,
       this.drag?.snap?.line,
@@ -396,6 +413,20 @@ export class Session {
       at(this.panel, right ? Math.max(8, w - this.panel.offsetWidth - 12) : 12, 12);
     }
     if (!b) return;
+    if (compact) {
+      if (!this.bar.hidden) {
+        // Overlay the controls in the usable corner. Neither the full edit
+        // palette nor its collapsed form consumes any camera fitting space.
+        const inset = zoomInsets(this.api);
+        at(
+          this.bar,
+          clamp(w - inset.right - this.bar.offsetWidth, w - this.bar.offsetWidth),
+          clamp(inset.top, h - this.bar.offsetHeight),
+        );
+        this.toolbar.position();
+      }
+      return;
+    }
     const points = coords(b, s),
       g = meta(b);
     const rect = bounds([points.nw, points.ne, points.sw, points.se]);
@@ -448,6 +479,7 @@ export class Session {
     this.reset();
   }
   close = () => {
+    if (this.panelType === "pick") this.toolbar.collapse();
     this.panelType = "";
     this.panel.hidden = true;
     this.panel.replaceChildren();
@@ -466,7 +498,7 @@ export class Session {
     this.win.clearTimeout(this.hoverTimer);
     this.refresh();
   }
-  reset = () => {
+  private clearMode(selected: string) {
     this.space.reset();
     this.hold?.cancel();
     this.disarm();
@@ -474,7 +506,15 @@ export class Session {
     this.tap = null;
     this.touches.clear();
     this.restoreTouch();
-    this.select("");
+    this.select(selected);
+  }
+  prepareInsertion() {
+    this.clearMode(this.selected);
+    this.toolbar.expand();
+  }
+  reset = () => {
+    this.clearMode("");
+    this.toolbar.collapse();
   };
   disarm() {
     this.armed = null;
@@ -485,16 +525,17 @@ export class Session {
   pick() {
     if (this.readOnly) return;
     const opened = this.panelType === "pick";
-    this.reset();
-    if (opened) return;
+    if (opened) return this.reset();
+    this.clearMode("");
+    this.toolbar.expand();
     this.panel.hidden = false;
     this.panelType = "pick";
     picker(
       this.panel,
       this.plugin.prefs,
       (item) => {
-        this.close();
         this.armed = item;
+        this.close();
         if (!this.state.penMode) this.layer.classList.add("stp-placing");
         this.hint.hidden = false;
         this.hint.textContent = "Drag to draw · " + item.name;
@@ -844,6 +885,7 @@ export class Session {
     this.flush();
     const target = e.target as HTMLElement;
     if (this.space.down(e)) return;
+    if (!this.dock.contains(target) && !this.panel.contains(target)) this.toolbar.collapse();
     const grip = target.closest<HTMLElement>("[data-grip]")?.dataset.grip;
     if (!grip && this.layer.contains(target) && !target.classList.contains("stp-placing")) return;
     if (!grip && !target.closest(".excalidraw__canvas") && target !== this.layer) return;
@@ -881,7 +923,7 @@ export class Session {
     const selection = this.state.activeTool.type === "selection";
     const rel = b && local(b, start);
     const border = b && Math.min(rel.x, rel.y, b.width - rel.x, b.height - rel.y) * this.state.zoom.value < 9;
-    const edge = e.pointerType === "mouse" && selection && border && !meta(b).positionLocked;
+    const edge = e.pointerType === "mouse" && selection && !tucked(this) && border && !meta(b).positionLocked;
     const box = grip ? handleBox : edge ? b : null;
     if (this.armed && e.pointerType === "touch" && this.state.penMode) return;
     if (this.armed || (box && !meta(box).positionLocked)) {
@@ -1014,6 +1056,7 @@ export class Session {
             this.addPaper(result[0], this.armed.id, d.snap?.target);
           else new Notice("The snap target changed. Please place the box again.");
           this.disarm();
+          this.toolbar.collapse();
         }
       } else if (distance(p, d.pixel) > 1) {
         const layout: Layout = d.layout;
@@ -1058,6 +1101,7 @@ export class Session {
     if (this.drag?.id === e.pointerId) {
       this.drag = null;
       this.preview = [];
+      if (this.armed) this.reset();
       this.refresh();
     }
   };

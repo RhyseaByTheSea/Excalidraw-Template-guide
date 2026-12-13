@@ -1,9 +1,11 @@
 import type { Session } from "./session";
 import { Expansion } from "./expansion";
 import { isBox } from "./scene";
+import { changedSeams } from "./borders";
 import { world } from "./geometry";
 import { project, unproject } from "./render";
-import { dot, add, mul, normal, Point } from "./spatial";
+import type { Obstruction } from "./push";
+import { dot, add, mul, Point } from "./spatial";
 declare const require: any;
 const { setIcon, Notice } = require("obsidian");
 type Mode = "empty" | "ruled";
@@ -26,6 +28,7 @@ type Run = {
   zoom: number;
   dirty: boolean;
   distance: number;
+  limit?: Obstruction;
   changes: any[];
   lastTime: number;
 };
@@ -66,14 +69,12 @@ export class SpaceTool {
     );
     this.trigger.classList.add("stp-insert");
     this.arrow = key(s.dock, "Space mode", "chevron-down", () => {
-      const open = this.menu.hidden;
-      s.reset();
-      if (open) {
-        this.menu.hidden = false;
-        this.sync();
-        this.position();
-        s.refresh();
-      }
+      if (!this.menu.hidden) return s.reset();
+      s.prepareInsertion();
+      this.menu.hidden = false;
+      this.sync();
+      this.position();
+      s.refresh();
     });
     this.arrow.classList.add("stp-mode-arrow");
     this.arrow.setAttribute("aria-haspopup", "menu");
@@ -122,7 +123,7 @@ export class SpaceTool {
   private arm(mode: Mode) {
     const s = this.s;
     if (s.readOnly) return;
-    s.reset();
+    s.prepareInsertion();
     s.flush();
     if (this.mode !== mode) {
       s.plugin.prefs.spaceMode = mode;
@@ -131,7 +132,7 @@ export class SpaceTool {
     this.active = true;
     s.layer.classList.add("stp-space-armed");
     s.hint.replaceChildren();
-    s.hint.textContent = name(mode) + " · Drag down";
+    s.hint.textContent = name(mode) + " · Drag down inside a template";
     const close = s.hint.ownerDocument.createElement("button");
     close.type = "button";
     close.className = "stp-tool";
@@ -194,6 +195,7 @@ export class SpaceTool {
     if (!this.menu.hidden && !this.s.dock.contains(e.target as Node)) {
       this.menu.hidden = true;
       this.sync();
+      this.s.toolbar.collapse();
       this.s.refresh();
     }
     if (!this.run || e.pointerId === this.run.id) return;
@@ -238,7 +240,12 @@ export class SpaceTool {
       start = unproject(pixel, s.state);
     const records = s.scene.all().slice();
     try {
-      const plan = new Expansion(records, start, this.mode);
+      const plan = new Expansion(records, start, this.mode, s.selected);
+      if (!plan.target) {
+        s.reset();
+        new Notice("Start inside a template to insert space.");
+        return true;
+      }
       this.run = {
         id: e.pointerId,
         pointer: e.pointerType,
@@ -296,6 +303,7 @@ export class SpaceTool {
       );
     };
     const r = d.plan.preview(raw * d.zoom < 2 ? 0 : raw, preview ? visible : undefined);
+    d.limit = r.limit;
     d.distance = r.distance;
     d.changes = r.changes;
     d.dirty = false;
@@ -320,7 +328,6 @@ export class SpaceTool {
       this.compute(d);
       const problem = d.plan.issue;
       s.reset();
-      if (d.distance <= 0) return true;
       if (problem) {
         const el = problem.element;
         new Notice(problem.message, 4200);
@@ -346,6 +353,15 @@ export class SpaceTool {
       }
       // Omit side-resize/capture options. This operation never repartitions ink.
       if (d.changes.length) s.scene.commit(d.changes, "IMMEDIATELY");
+      if (d.limit) {
+        this.blocker = d.limit.element;
+        new Notice(d.limit.message);
+        this.timeout = s.win.setTimeout(() => {
+          this.blocker = undefined;
+          s.refresh();
+        }, 2600);
+        s.refresh();
+      }
     } catch (err) {
       s.reset();
       console.warn("Study Templates insertion failed", err);
@@ -354,7 +370,7 @@ export class SpaceTool {
     return true;
   }
   private autoScroll(d: Run) {
-    if (d.plan.issue || this.distance(d) * d.zoom < 6) return false;
+    if (d.plan.issue || d.limit || this.distance(d) * d.zoom < 6) return false;
     const s = this.s,
       r = d.pixel;
     const speed = (p: number, extent: number) =>
@@ -394,13 +410,13 @@ export class SpaceTool {
         return;
       }
       const overrides = new Map(),
-        boxes = new Set<string>(),
+        boxes = new Map<string, any>(),
         preview = [];
       const z = d.zoom,
         state = s.state;
       for (const e of d.changes) {
         if (isBox(e)) {
-          boxes.add(e.id);
+          boxes.set(e.id, e);
           overrides.set(e.id, { opacity: 0 });
           preview.push(e);
           continue;
@@ -417,6 +433,11 @@ export class SpaceTool {
           y = (e.y + state.scrollY) * z,
           r = (e.width + e.height + 8) * z;
         if (x + r >= 0 && y + r >= 0 && x - r <= state.width && y - r <= state.height) preview.push(e);
+      }
+      for (const box of changedSeams(s.boxes, boxes)) {
+        boxes.set(box.id, box);
+        overrides.set(box.id, { opacity: 0 });
+        preview.push(box);
       }
       for (const e of d.edges)
         if (boxes.has(e.customData?.studyBorder?.owner)) overrides.set(e.id, { opacity: 0 });
@@ -439,11 +460,13 @@ export class SpaceTool {
       z = s.state.zoom.value;
     if (!ctx || !w || !h) return;
     ctx.save();
-    const danger = d?.plan.issue?.element || this.blocker;
+    const danger = d?.plan.issue?.element || d?.limit?.element || this.blocker;
     if (d) {
-      const a = project(d.plan.boundary, s.state),
-        b = add(a, mul(d.plan.axis, d.distance * z)),
-        t = mul(normal(d.plan.axis), Math.hypot(w, h) * 3);
+      const paper = d.plan.target;
+      const at = (x: number) => project(world(paper, { x, y: d.plan.seam }), s.state);
+      const a = at(0),
+        b = at(paper.width),
+        shift = mul(d.plan.axis, d.distance * z);
       const line = (u: Point, v: Point) => {
         ctx.moveTo(u.x, u.y);
         ctx.lineTo(v.x, v.y);
@@ -466,44 +489,17 @@ export class SpaceTool {
         line(x, y);
         ctx.stroke();
       };
-      const localCuts = [];
-      if (!danger)
-        for (const paper of s.preview) {
-          const cut = d.plan.cuts.get(paper.id);
-          if (cut === undefined) continue;
-          const at = (x: number, y: number) => project(world(paper, { x, y }), s.state);
-          const u = at(0, cut),
-            v = at(paper.width, cut);
-          if (
-            [u, v].every((point) => Math.abs(dot(d.plan.axis, add(point, mul(a, -1)))) < 0.1) &&
-            Math.cos(paper.angle) * d.plan.axis.y - Math.sin(paper.angle) * d.plan.axis.x > 0
-          )
-            continue;
-          localCuts.push({ paper, u, v, x: at(0, cut + d.distance), y: at(paper.width, cut + d.distance) });
-        }
-      ctx.save();
-      for (const { paper } of localCuts) {
-        const start = project(world(paper, { x: 0, y: 0 }), s.state);
-        ctx.beginPath();
-        ctx.rect(0, 0, w, h);
-        ctx.translate(start.x, start.y);
-        ctx.rotate(paper.angle);
-        ctx.rect(0, 0, paper.width * z, paper.height * z);
-        ctx.rotate(-paper.angle);
-        ctx.translate(-start.x, -start.y);
-        ctx.clip("evenodd");
-      }
-      strip(add(a, t), add(a, mul(t, -1)), add(b, t), add(b, mul(t, -1)));
-      ctx.restore();
-      for (const { u, v, x, y } of localCuts) strip(u, v, x, y);
+      strip(a, b, add(a, shift), add(b, shift));
       const count = d.plan.step ? Math.round(d.distance / d.plan.step) : 0;
       const value = d.plan.step
         ? count + (count === 1 ? " line" : " lines")
         : Math.round(d.distance * 10) / 10 + " units";
       const adjusted = Math.abs(dot(d.plan.axis, add(d.plan.boundary, mul(d.start, -1)))) * z > 1;
       const note = this.note;
-      note.textContent = d.plan.issue?.message || (adjusted ? "Row protected · " : "") + "+ " + value;
-      note.classList.toggle("stp-warning", !!d.plan.issue);
+      note.textContent =
+        d.plan.issue?.message ||
+        (d.limit ? "Lock limit · " : adjusted ? "Row protected · " : "") + "+ " + value;
+      note.classList.toggle("stp-warning", !!danger);
       note.hidden = false;
       note.style.left = limit(d.pixel.x + 22, w - note.offsetWidth) + "px";
       note.style.top = limit(d.pixel.y - note.offsetHeight - 32, h - note.offsetHeight) + "px";

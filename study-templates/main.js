@@ -183,6 +183,7 @@ exports.logical = logical;
 exports.styled = styled;
 exports.inherit = inherit;
 exports.segments = segments;
+exports.changedSeams = changedSeams;
 exports.reconcile = reconcile;
 const spatial_1 = require("./spatial");
 const meta = (box) => box?.customData?.studyTemplate;
@@ -304,6 +305,34 @@ function exposed(box, family) {
 function segments(box, boxes) {
     const family = meta(box).showInternal === false ? components(boxes.filter(liveBox)).get(box.id) || [] : [];
     return exposed(box, family).edges.map(({ from, to }) => [from, to]);
+}
+// An unmoved neighbour can gain or lose a visible segment when the length
+// of a shared edge changes. Repaint just those borders during insertion.
+function changedSeams(boxes, drafts) {
+    const result = [];
+    if (![...drafts.values()].some((b) => meta(b).showInternal === false))
+        return result;
+    const families = components(boxes);
+    for (const b of boxes) {
+        if (drafts.has(b.id) || meta(b).showInternal !== false)
+            continue;
+        const family = families.get(b.id);
+        if (!family.some((peer) => drafts.has(peer.id)))
+            continue;
+        const old = exposed(b, family).edges;
+        const next = exposed(b, family.map((peer) => drafts.get(peer.id) || peer)).edges;
+        if (old.length !== next.length ||
+            old.some((e, i) => {
+                const p = next[i];
+                return (e.side !== p.side ||
+                    e.from.x !== p.from.x ||
+                    e.from.y !== p.from.y ||
+                    e.to.x !== p.to.x ||
+                    e.to.y !== p.to.y);
+            }))
+            result.push(b);
+    }
+    return result;
 }
 function changed(e) {
     return {
@@ -455,6 +484,300 @@ function reconcile(elements, ea) {
 }
 
 },
+"./contact":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.footprint = footprint;
+exports.extent = extent;
+exports.gap = gap;
+const spatial_1 = require("./spatial");
+const cache = new WeakMap();
+// During a drag most pen paths never approach a moving object. Retain
+// packed world coordinates and defer per-segment geometry until needed.
+const paths = new WeakMap();
+const sub = (a, b) => ({ x: a.x - b.x, y: a.y - b.y });
+function capsule(a, b, radius) {
+    const half = (0, spatial_1.mul)(sub(b, a), 0.5);
+    return { c: (0, spatial_1.add)(a, half), vectors: [half], radius };
+}
+function penPath(samples, radius, filled) {
+    const path = { samples, radius };
+    const shape = {
+        get pieces() {
+            const pieces = [];
+            const contour = filled ? [] : undefined;
+            const first = { x: samples[0], y: samples[1] };
+            let a = first;
+            contour?.push(a);
+            for (let i = 2; i < samples.length; i += 2) {
+                const b = { x: samples[i], y: samples[i + 1] };
+                pieces.push(capsule(a, b, radius));
+                contour?.push(b);
+                a = b;
+            }
+            if (filled || samples.length === 2)
+                pieces.push(capsule(a, first, radius));
+            Object.defineProperty(shape, "pieces", { value: pieces });
+            if (filled)
+                shape.fill = contour;
+            paths.delete(shape);
+            return pieces;
+        },
+    };
+    paths.set(shape, path);
+    return shape;
+}
+function footprint(e) {
+    const [u, v] = (0, spatial_1.axes)(e);
+    const radius = e.customData?.studyTemplate || e.type === "text" || e.type === "image"
+        ? 0
+        : Math.max(0, (e.strokeWidth ?? 0) / 2);
+    if (e.points?.length) {
+        let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+        for (const [x, y] of e.points) {
+            l = Math.min(l, x);
+            r = Math.max(r, x);
+            t = Math.min(t, y);
+            b = Math.max(b, y);
+        }
+        // Negative and backtracking samples are common. Excalidraw's pivot is
+        // the centre of their bounds, not half the width from the first sample.
+        const x = (l + r) / 2, y = (b + t) / 2, c = { x: e.x + x, y: e.y + y };
+        const fill = e.points.length >= 3 &&
+            e.type !== "arrow" &&
+            e.backgroundColor &&
+            !/^(transparent|#[\da-f]{6}00|#[\da-f]{3}0)$/i.test(e.backgroundColor);
+        if (!e.startArrowhead && !e.endArrowhead) {
+            const samples = new Float64Array(e.points.length * 2);
+            let i = 0;
+            for (const [a, h] of e.points) {
+                samples[i++] = c.x + u.x * (a - x) + v.x * (h - y);
+                samples[i++] = c.y + u.y * (a - x) + v.y * (h - y);
+            }
+            return penPath(samples, radius, !!fill);
+        }
+        const points = e.points.map(([a, h]) => (0, spatial_1.add)(c, (0, spatial_1.add)((0, spatial_1.mul)(u, a - x), (0, spatial_1.mul)(v, h - y))));
+        const pieces = [];
+        const segment = (a, b) => {
+            pieces.push(capsule(a, b, radius));
+        };
+        if (points.length === 1)
+            segment(points[0], points[0]);
+        for (let i = 1; i < points.length; i++)
+            segment(points[i - 1], points[i]);
+        // Standard straight arrowheads. Use the terminal segment direction in
+        // scene coordinates. An arrow's decoration often extends beyond the shaft.
+        const tip = (kind, a, b) => {
+            if (!kind || !b)
+                return;
+            const d = sub(b, a), length = Math.hypot(d.x, d.y);
+            if (!length)
+                return;
+            const diamond = kind.startsWith("diamond");
+            const size = Math.min(kind === "arrow" ? 25 : diamond ? 12 : 15, length / (diamond ? 4 : 2));
+            if (kind === "dot" || kind.startsWith("circle")) {
+                pieces.push({ c: a, vectors: [{ x: 0, y: 0 }], radius: Math.max(radius, size / 2 + radius - 1) });
+                return;
+            }
+            if (!diamond && !kind.startsWith("triangle") && kind !== "bar" && kind !== "arrow")
+                return;
+            const angle = ((kind === "bar" ? 90 : kind === "arrow" ? 20 + Math.min(10, ((25 - size) * 2) / 3) : 25) * Math.PI) /
+                180;
+            const back = (0, spatial_1.mul)(d, size / length), base = (0, spatial_1.add)(a, (0, spatial_1.mul)(back, Math.cos(angle)));
+            const wing = (0, spatial_1.mul)({ x: -back.y, y: back.x }, Math.sin(angle));
+            const l = (0, spatial_1.add)(base, wing), r = sub(base, wing);
+            segment(a, l);
+            segment(a, r);
+            if (diamond) {
+                const rear = (0, spatial_1.add)(a, (0, spatial_1.mul)(back, 2));
+                segment(l, rear);
+                segment(r, rear);
+            }
+            else if (kind.startsWith("triangle"))
+                segment(l, r);
+        };
+        if (e.type === "arrow" || e.type === "line") {
+            tip(e.startArrowhead, points[0], points[1]);
+            tip(e.endArrowhead, points[points.length - 1], points[points.length - 2]);
+        }
+        if (fill)
+            segment(points[points.length - 1], points[0]);
+        return { pieces, fill: fill ? points : undefined };
+    }
+    const w = (e.width || 0) / 2, h = (e.height || 0) / 2;
+    const c = { x: e.x + w, y: e.y + h }, a = (0, spatial_1.mul)(u, w), b = (0, spatial_1.mul)(v, h);
+    const vectors = e.type === "diamond" ? [(0, spatial_1.mul)((0, spatial_1.add)(a, b), 0.5), (0, spatial_1.mul)(sub(a, b), 0.5)] : [a, b];
+    return { pieces: [{ c, vectors, radius, ellipse: e.type === "ellipse" && w !== 0 && h !== 0 }] };
+}
+// Reuse one projected copy for the entire gesture. x is across the drag
+// and y runs parallel to its unit axis, regardless of paper orientation.
+function project(shape, n) {
+    const hit = cache.get(shape);
+    if (hit?.parts && hit.axis.x === n.x && hit.axis.y === n.y)
+        return hit;
+    const t = { x: n.y, y: -n.x };
+    const xy = (p) => ({ x: (0, spatial_1.dot)(p, t), y: (0, spatial_1.dot)(p, n) });
+    const bounds = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+    const parts = shape.pieces.map((piece) => {
+        const { radius, ellipse } = piece;
+        const c = xy(piece.c), vectors = piece.vectors.map((v) => {
+            const p = xy(v);
+            return p.x < 0 ? (0, spatial_1.mul)(p, -1) : p;
+        });
+        const [u, v] = vectors;
+        const w = radius + (ellipse ? Math.hypot(u.x, v.x) : u.x + (v?.x ?? 0));
+        const h = radius + (ellipse ? Math.hypot(u.y, v.y) : Math.abs(u.y) + Math.abs(v?.y ?? 0));
+        const part = {
+            c,
+            vectors,
+            radius,
+            ellipse,
+            left: c.x - w,
+            right: c.x + w,
+            top: c.y - h,
+            bottom: c.y + h,
+        };
+        bounds.left = Math.min(bounds.left, part.left);
+        bounds.right = Math.max(bounds.right, part.right);
+        bounds.top = Math.min(bounds.top, part.top);
+        bounds.bottom = Math.max(bounds.bottom, part.bottom);
+        return part;
+    });
+    const result = { axis: { ...n }, bounds, parts };
+    cache.set(shape, result);
+    return result;
+}
+function extent(shape, axis) {
+    const hit = cache.get(shape);
+    if (hit && hit.axis.x === axis.x && hit.axis.y === axis.y)
+        return hit.bounds;
+    const path = paths.get(shape);
+    if (!path)
+        return project(shape, axis).bounds;
+    // The extrema of a stroked polyline are its projected sample extrema
+    // expanded by the round cap radius, even on a diagonal axis.
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    const { samples, radius } = path;
+    for (let i = 0; i < samples.length; i += 2) {
+        const x = samples[i] * axis.y - samples[i + 1] * axis.x;
+        const y = samples[i] * axis.x + samples[i + 1] * axis.y;
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+    }
+    const bounds = { left: left - radius, right: right + radius, top: top - radius, bottom: bottom + radius };
+    cache.set(shape, { axis: { ...axis }, bounds, parts: null });
+    return bounds;
+}
+// A translated by distance d meets B when (0,d) is inside B minus A.
+// For polygonal pieces this difference has a lower hull of at most four
+// edges plus a disk. Minimise y - sqrt(radius^2 - x^2) along each edge.
+// Mirroring y gives the exit distance, used to detect existing overlaps.
+function polygonEntry(a, b, sign) {
+    const vectors = a.vectors.concat(b.vectors);
+    vectors.sort((u, v) => sign * (u.y * v.x - v.y * u.x));
+    const radius = a.radius + b.radius;
+    let x = b.c.x - a.c.x, y = sign * (b.c.y - a.c.y);
+    for (const v of vectors) {
+        x -= v.x;
+        y -= v.x > 0 ? sign * v.y : Math.abs(v.y);
+    }
+    let best = Infinity;
+    for (const v of vectors) {
+        if (!v.x)
+            continue;
+        const next = x + 2 * v.x;
+        if (next >= -radius && x <= radius) {
+            const slopeY = sign * v.y;
+            const target = radius === 0 ? 0 : (-radius * slopeY) / Math.hypot(v.x, slopeY);
+            const at = Math.max(x, Math.min(next, target));
+            const entry = y + ((at - x) / v.x) * slopeY - Math.sqrt(Math.max(0, radius * radius - at * at));
+            best = Math.min(best, entry);
+        }
+        y += 2 * sign * v.y;
+        x = next;
+    }
+    // Parallel vertical segments and stationary pen taps have no sloping edge.
+    return best === Infinity ? y - Math.sqrt(Math.max(0, radius * radius - x * x)) : best;
+}
+// For a true ellipse, bisect the normal of the lower supporting line until
+// the support point reaches x=0. Every candidate is a lower bound on first
+// contact, including when the opposing shape has a flat face or a corner.
+function ellipseEntry(a, b, sign) {
+    const dx = b.c.x - a.c.x, dy = sign * (b.c.y - a.c.y), radius = a.radius + b.radius;
+    let lo = -Math.PI / 2, hi = Math.PI / 2, best = -Infinity;
+    for (let i = 0; i < 50; i++) {
+        const angle = (lo + hi) / 2, s = Math.sin(angle), c = Math.cos(angle);
+        let x = dx - radius * s, d = dx * s - radius;
+        for (const piece of [a, b]) {
+            if (piece.ellipse) {
+                const [u, v] = piece.vectors;
+                const p = s * u.x + c * sign * u.y, q = s * v.x + c * sign * v.y, r = Math.hypot(p, q);
+                x -= (p * u.x + q * v.x) / r;
+                d -= r;
+            }
+            else {
+                for (const v of piece.vectors) {
+                    const p = s * v.x + c * sign * v.y;
+                    x -= Math.sign(p) * v.x;
+                    d -= Math.abs(p);
+                }
+            }
+        }
+        best = Math.max(best, dy + d / c);
+        if (Math.abs(x) < 1e-12)
+            break;
+        if (x > 0)
+            lo = angle;
+        else
+            hi = angle;
+    }
+    return best;
+}
+// Boundary intersections are already covered by capsule pairs. A filled
+// contour can also entirely contain another element without touching it.
+function contains(path, p) {
+    let inside = false;
+    for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+        const a = path[i], b = path[j];
+        if (a.y > p.y !== b.y > p.y && p.x < a.x + ((p.y - a.y) * (b.x - a.x)) / (b.y - a.y))
+            inside = !inside;
+    }
+    return inside;
+}
+function possible(a, b) {
+    return a.right > b.left + spatial_1.EPS && b.right > a.left + spatial_1.EPS && b.bottom > a.top + spatial_1.EPS;
+}
+/** Forward scene distance before a positive contact. A pair already
+ * overlapping at drag start is excluded, even for a multi-segment path. */
+function gap(a, b, axis) {
+    if (!possible(extent(a, axis), extent(b, axis)))
+        return Infinity;
+    const u = project(a, axis), v = project(b, axis);
+    if ((a.fill && contains(a.fill, b.pieces[0].c)) || (b.fill && contains(b.fill, a.pieces[0].c)))
+        return Infinity;
+    let best = Infinity;
+    for (const p of u.parts) {
+        if (!possible(p, v.bounds) || v.bounds.top - p.bottom >= best)
+            continue;
+        for (const q of v.parts) {
+            if (!possible(p, q) || q.top - p.bottom >= best)
+                continue;
+            const entry = p.ellipse || q.ellipse ? ellipseEntry : polygonEntry;
+            const first = entry(p, q, 1);
+            if (first < -spatial_1.EPS) {
+                if (entry(p, q, -1) < -spatial_1.EPS)
+                    return Infinity;
+                continue;
+            }
+            best = Math.min(best, first <= spatial_1.EPS ? 0 : first);
+        }
+    }
+    return best;
+}
+
+},
 "./expansion":function(module,exports,require){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -464,37 +787,8 @@ const layers_1 = require("./layers");
 const scene_1 = require("./scene");
 const patterns_1 = require("./patterns");
 const spatial_1 = require("./spatial");
-const south = { x: 0, y: 1 };
-const same = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) < spatial_1.EPS;
+const push_1 = require("./push");
 const across = (n) => ({ x: n.y, y: -n.x });
-// A line crossing a tilted rectangle has a finite segment inside the box.
-// Use its midpoint, rather than a corner or the axis-aligned bounding box.
-function intersection(box, axis, start) {
-    const p = (0, geometry_1.local)(box, start);
-    const [u, v] = (0, spatial_1.axes)(box), tangent = across(axis);
-    const dx = (0, spatial_1.dot)(tangent, u), dy = (0, spatial_1.dot)(tangent, v);
-    let lo = -Infinity, hi = Infinity;
-    for (const [at, dir, size] of [
-        [p.x, dx, box.width],
-        [p.y, dy, box.height],
-    ]) {
-        if (Math.abs(dir) < spatial_1.EPS) {
-            if (at < -spatial_1.EPS || at > size + spatial_1.EPS)
-                return null;
-        }
-        else {
-            const a = -at / dir, b = (size - at) / dir;
-            lo = Math.max(lo, Math.min(a, b));
-            hi = Math.min(hi, Math.max(a, b));
-        }
-    }
-    if (hi - lo < spatial_1.EPS)
-        return null;
-    return {
-        seam: Math.max(0, Math.min(box.height, p.y + (dy * (lo + hi)) / 2)),
-        distance: Math.max(lo, 0, -hi),
-    };
-}
 // Native paths rotate around the bounds midpoint, which may be anywhere
 // relative to their first sample. Never rewrite or normalise the samples.
 function measure(e, axis, owner, at) {
@@ -512,7 +806,6 @@ function measure(e, axis, owner, at) {
         y = (t + b) / 2;
     }
     const pivot = { x: e.x + x, y: e.y + y };
-    const endpoint = ([a, h]) => (0, spatial_1.add)(pivot, (0, spatial_1.add)((0, spatial_1.mul)(u, a - x), (0, spatial_1.mul)(v, h - y)));
     const bounds = (paper) => {
         const n = paper?.down || axis, t = across(n);
         const center = paper ? (0, geometry_1.local)(paper.box, pivot) : { x: (0, spatial_1.dot)(t, pivot), y: (0, spatial_1.dot)(n, pivot) };
@@ -538,9 +831,10 @@ function measure(e, axis, owner, at) {
             top = center.y - h;
             bottom = center.y + h;
         }
-        return { e, paper, left, right, top, bottom };
+        const pad = e.type === "text" || e.type === "image" || (0, scene_1.isBox)(e) ? 0 : (e.strokeWidth || 0) / 2;
+        return { e, paper, left: left - pad, right: right + pad, top: top - pad, bottom: bottom + pad };
     };
-    // Unlinked handwriting still follows the paper under it during a canvas
+    // Unlinked handwriting follows the frontmost enclosing paper during a local
     // insertion. This is geometric inclusion, never a change to its ownership.
     let item;
     if (owner)
@@ -557,17 +851,13 @@ function measure(e, axis, owner, at) {
         }
         item ?? (item = bounds());
     }
-    const pad = e.type === "text" || e.type === "image" ? 0 : (e.strokeWidth || 0) / 2;
-    item.top -= pad;
-    item.bottom += pad;
-    return { item, endpoint };
+    return item;
 }
-// Keep each group, frame, binding graph and continuous split stroke rigid.
+// Keep each group, frame, binding graph rigid.
 class Components {
     constructor() {
         this.parents = new Map();
         this.groups = new Map();
-        this.tips = new Map();
     }
     root(id) {
         let p = id;
@@ -593,12 +883,6 @@ class Components {
             this.connect(e.id, ref.id);
         for (const ref of [e.frameId, e.containerId, e.startBinding?.elementId, e.endBinding?.elementId])
             this.connect(e.id, ref);
-    }
-    touch(e, pt) {
-        // The splitter preserves the native seed and the exact shared sample.
-        const key = [e.seed, Math.round(pt.x * 1e5), Math.round(pt.y * 1e5)].join("/");
-        this.connect(e.id, this.tips.get(key));
-        this.tips.set(key, e.id);
     }
 }
 // Associate short handwriting runs with nearby writing baselines in the
@@ -685,187 +969,209 @@ function protect(p, seam) {
     }
     return seam;
 }
-/** An immutable drag snapshot. Only preview() runs on pointer movement.
- * Scene.commit consumes the returned changes with no capture/split targets. */
+function lock(e) {
+    // Linked rectangles have a native edit guard. Only a user lock should stop
+    // a plugin transform, including one arriving through a chain of collisions.
+    const g = (0, scene_1.meta)(e);
+    if ((0, scene_1.isBox)(e)) {
+        if (g.positionLocked || (e.locked && !g.linked && !g.parent && !g.peers?.length))
+            return { message: "Unlock this template before inserting more space.", element: e };
+    }
+    else if (e.locked)
+        return { message: "Unlock this item before inserting more space.", element: e };
+}
+const conflict = (element) => ({
+    element,
+    message: "This would separate connected artwork. Choose a different boundary.",
+});
+/** Resolve ownership and row associations once at pointer-down. Every frame
+ * and the final commit reuse this scene, even after reversing a drag. */
 class Expansion {
-    constructor(all, start, mode) {
+    constructor(all, start, mode, selected) {
         this.mode = mode;
+        this.axis = { x: 0, y: 1 };
         this.step = 0;
-        // Expose local cuts to draw a truthful preview when several different
-        // paper orientations or protected rows intersect the same gesture.
-        this.cuts = new Map();
-        this.actions = [];
-        this.nesting = [];
+        this.seam = 0;
+        this.boxes = new Map();
+        this.boundary = start;
         const live = all.filter((e) => !e.isDeleted && !e.customData?.studyBorder);
         const boxes = live.filter(scene_1.isBox).map(scene_1.own);
-        const primary = (0, layers_1.topAt)(boxes, start);
-        this.axis = primary ? (0, spatial_1.direction)(primary, "s") : south;
-        this.boundary = start;
+        for (const box of boxes)
+            this.boxes.set(box.id, box);
+        const picked = this.boxes.get(selected);
+        const target = picked && (0, geometry_1.contains)(picked, start) ? picked : (0, layers_1.topAt)(boxes, start);
+        if (!target)
+            return;
+        this.target = target;
+        const cut = (0, geometry_1.local)(target, start);
+        this.seam = cut.y;
+        this.axis = (0, spatial_1.direction)(target, "s");
+        if (this.mode === "ruled")
+            this.step = (0, patterns_1.repeatPitch)((0, scene_1.meta)(target));
+        this.issue = lock(target);
+        if (this.issue)
+            return;
         const papers = boxes.map((box) => ({ box, down: (0, spatial_1.direction)(box, "s"), rows: new Map() }));
-        const paperById = new Map(papers.map((p) => [p.box.id, p]));
+        const primary = papers.find((p) => p.box === target);
         const owners = new Map();
-        const buckets = new Map();
+        const ancestors = new Set();
+        const localBoxes = new Set([target.id]);
+        const children = new Map();
         for (const p of papers) {
             const g = (0, scene_1.meta)(p.box);
-            buckets.set(p, []);
             if (g.linked)
                 for (const id of g.ids)
                     owners.set(id, p);
-            const parent = paperById.get(g.parent);
-            if (parent && !same(parent.down, p.down) && (0, spatial_1.surrounds)(parent.box, p.box))
-                this.nesting.push([parent.box, p.box]);
+            if ((0, spatial_1.surrounds)(p.box, target))
+                ancestors.add(p.box.id);
+            if (g.parent && (0, scene_1.meta)(this.boxes.get(g.parent))?.linked) {
+                if (!children.has(g.parent))
+                    children.set(g.parent, []);
+                children.get(g.parent).push(p.box.id);
+            }
         }
-        const components = new Components(), items = [];
-        for (const e of live) {
+        for (const id of localBoxes)
+            for (const child of children.get(id) || [])
+                localBoxes.add(child);
+        const components = new Components();
+        const inside = [];
+        const surfaces = new Set();
+        const foreign = new Set();
+        for (const e of live)
             components.record(e);
+        // Nesting carries a subtree, while peer links are intentionally absent
+        // from this graph. A neighbour only moves on contact.
+        for (const b of boxes) {
+            if (b === target || ancestors.has(b.id))
+                continue;
+            const parent = this.boxes.get((0, scene_1.meta)(b).parent);
+            if (!localBoxes.has(b.id))
+                foreign.add(b.id);
+            if (parent && (0, scene_1.meta)(parent).linked && !ancestors.has(parent.id) && parent !== target) {
+                components.connect(b.id, parent.id);
+                if ((0, spatial_1.surrounds)(parent, b))
+                    continue;
+            }
+            surfaces.add(b.id);
+            if (parent === target && localBoxes.has(b.id)) {
+                const child = measure(b, this.axis, primary, []);
+                // A nested worksheet is a rigid item. Keep its top edge above
+                // the gap or move the entire child together with its contents.
+                inside.push(child);
+                primary.rows.set(b.id, { top: child.top, bottom: child.bottom });
+            }
+        }
+        for (const e of live) {
             if ((0, scene_1.isBox)(e))
                 continue;
-            const { item, endpoint } = measure(e, this.axis, owners.get(e.id), papers);
-            if (e.type === "freedraw" && e.points?.length) {
-                components.touch(e, endpoint(e.points[0]));
-                components.touch(e, endpoint(e.points[e.points.length - 1]));
-            }
-            if (item.paper)
-                buckets.get(item.paper).push(item);
-            items.push(item);
+            const item = measure(e, this.axis, owners.get(e.id), papers);
+            const box = item.paper?.box;
+            if (box === target)
+                inside.push(item);
+            else if (box && !ancestors.has(box.id))
+                components.connect(e.id, box.id);
+            // A template's own surface shields its contents. Include protruding
+            // ink separately, since it can make contact before the border does.
+            if (!box ||
+                ancestors.has(box.id) ||
+                item.left < -spatial_1.EPS ||
+                item.right > box.width + spatial_1.EPS ||
+                item.top < -spatial_1.EPS ||
+                item.bottom > box.height + spatial_1.EPS)
+                surfaces.add(e.id);
         }
-        let reference = paperById.get(primary?.id);
-        if (!reference) {
-            let best = Infinity;
-            for (const p of papers) {
-                if (!(0, patterns_1.writing)((0, scene_1.meta)(p.box)))
+        associate(primary, inside, components);
+        this.seam = protect(primary, cut.y);
+        this.boundary = (0, geometry_1.world)(target, { x: cut.x, y: this.seam });
+        const internal = new Set(), moving = new Set();
+        for (const item of inside) {
+            const root = components.root(item.e.id);
+            internal.add(root);
+            if (item.bottom > this.seam + spatial_1.EPS || item.baseline >= this.seam)
+                moving.add(root);
+        }
+        const source = { records: [], surfaces: [target] };
+        const others = new Map();
+        const selectedRoot = components.root(target.id);
+        for (const record of live) {
+            const e = this.boxes.get(record.id) || record;
+            if (e === target)
+                continue;
+            const root = components.root(e.id);
+            if (root === selectedRoot) {
+                this.issue = conflict(e);
+                return;
+            }
+            if (ancestors.has(e.id))
+                continue;
+            if (internal.has(root)) {
+                if (!moving.has(root))
                     continue;
-                const cross = intersection(p.box, this.axis, start);
-                if (cross && cross.distance <= best) {
-                    best = cross.distance;
-                    reference = p;
-                }
-            }
-        }
-        if (this.mode === "ruled" && reference)
-            this.step = (0, patterns_1.repeatPitch)((0, scene_1.meta)(reference.box));
-        if (reference && same(this.axis, reference.down)) {
-            associate(reference, buckets.get(reference), components);
-            const cut = (0, geometry_1.local)(reference.box, start);
-            this.boundary = (0, geometry_1.world)(reference.box, { ...cut, y: protect(reference, cut.y) });
-        }
-        const line = (0, spatial_1.dot)(this.axis, this.boundary);
-        for (const p of papers) {
-            const range = (0, spatial_1.span)(p.box, this.axis);
-            if (p.box !== primary && range.lo >= line - spatial_1.EPS) {
-                p.move = true;
-                continue;
-            }
-            if (p.box !== primary && range.hi <= line + spatial_1.EPS)
-                continue;
-            const cut = intersection(p.box, this.axis, this.boundary);
-            if (!cut)
-                continue;
-            if (p !== reference || !same(this.axis, p.down))
-                associate(p, buckets.get(p), components);
-            p.seam = protect(p, cut.seam);
-            this.cuts.set(p.box.id, p.seam);
-        }
-        this.plan(items, papers, components, line);
-        this.issue = this.blocker;
-    }
-    plan(items, papers, components, line) {
-        const groups = new Map();
-        for (const item of items) {
-            const k = components.root(item.e.id);
-            if (!groups.has(k))
-                groups.set(k, []);
-            groups.get(k).push(item);
-        }
-        const incompatible = (element) => {
-            this.blocker = {
-                message: "This would separate connected artwork. Choose a different boundary.",
-                element,
-            };
-        };
-        const rigidPapers = new Map();
-        for (const p of papers) {
-            const k = components.root(p.box.id);
-            if (!rigidPapers.has(k))
-                rigidPapers.set(k, []);
-            rigidPapers.get(k).push(p);
-            const b = p.box, g = (0, scene_1.meta)(b);
-            if (!p.move && p.seam === undefined)
-                continue;
-            if (g.positionLocked || (b.locked && !g.linked && !g.parent && !g.peers?.length)) {
-                this.blocker = { message: "Unlock this template before inserting space.", element: b };
-                return;
-            }
-            this.actions.push({ e: b, axis: p.down, seam: p.seam });
-        }
-        for (const [k, boxes] of rigidPapers) {
-            if (boxes.length < 2 && !groups.has(k))
-                continue;
-            const first = boxes[0];
-            if (boxes.some((p) => p.seam !== undefined || p.move !== first.move || (p.move && !same(p.down, first.down)))) {
-                incompatible(first.box);
-                return;
-            }
-        }
-        const moves = (i) => !i.paper
-            ? i.bottom > line + spatial_1.EPS
-            : i.paper.move ||
-                (i.paper.seam !== undefined && (i.bottom > i.paper.seam + spatial_1.EPS || i.baseline >= i.paper.seam));
-        for (const [k, members] of groups) {
-            const rigid = rigidPapers.get(k)?.[0];
-            if (!rigid?.move && !members.some(moves))
-                continue;
-            const axis = rigid?.down || members[0].paper?.down || south;
-            for (const i of members) {
-                const { e, paper } = i;
-                if (e.locked) {
-                    this.blocker = { message: "Unlock this item before inserting space.", element: e };
+                this.issue = lock(e) || (foreign.has(e.id) ? conflict(e) : undefined);
+                if (this.issue)
                     return;
-                }
-                if (!same(axis, paper?.down || south) ||
-                    (rigid && !rigid.move) ||
-                    (paper && !moves(i) && (i.baseline !== undefined || paper.seam === undefined))) {
-                    incompatible(e);
-                    return;
-                }
-                this.actions.push({ e, axis });
+                source.records.push(e);
+                if (surfaces.has(e.id) && !localBoxes.has(e.id))
+                    source.surfaces.push(e);
+                continue;
             }
+            let unit = others.get(root);
+            if (!unit) {
+                unit = { records: [], surfaces: [] };
+                others.set(root, unit);
+            }
+            unit.records.push(e);
+            if (surfaces.has(e.id))
+                unit.surfaces.push(e);
+            unit.lock ?? (unit.lock = lock(e));
         }
+        this.chain = new push_1.PushChain(source, Array.from(others.values()), this.axis);
     }
     preview(rawDistance, visible) {
-        this.issue = this.blocker;
         const raw = Number.isFinite(rawDistance) ? Math.max(0, rawDistance) : 0;
-        const distance = this.step ? Math.round(raw / this.step + 1e-10) * this.step : raw;
-        if (distance <= spatial_1.EPS || this.issue)
-            return { changes: [], distance };
-        const changes = [];
-        for (const { e, axis, seam } of this.actions) {
-            const dx = axis.x * distance, dy = axis.y * distance;
-            if (seam === undefined) {
-                // Visibility is a preview optimisation only. Validation always covers
-                // the full drawing, and the final, unfiltered pass includes every item.
-                if (!visible || (0, scene_1.isBox)(e) || visible(e, dx, dy))
-                    changes.push({ ...e, x: e.x + dx, y: e.y + dy });
+        const request = this.step ? Math.round(raw / this.step + 1e-10) * this.step : raw;
+        if (!this.chain || request <= spatial_1.EPS)
+            return { distance: 0, changes: [] };
+        const { distance, limit, moving } = this.chain.resolve(request, this.step);
+        if (distance <= spatial_1.EPS)
+            return { distance: 0, changes: [], limit };
+        const b = this.target, delta = (0, spatial_1.mul)(this.axis, distance);
+        // Moving the centre by half the growth keeps the rotated top edge fixed.
+        const grown = {
+            ...b,
+            x: b.x + delta.x / 2,
+            y: b.y + (delta.y - distance) / 2,
+            height: b.height + distance,
+        };
+        const changes = [(0, scene_1.patch)(grown, (0, patterns_1.insertRegion)(b, this.seam, distance, this.step ? this.mode : "empty"))];
+        const moved = new Map([[b.id, changes[0]]]);
+        for (const { unit, at } of moving) {
+            if (distance <= at + spatial_1.EPS)
+                break;
+            const shift = (0, spatial_1.mul)(this.axis, distance - at);
+            for (const e of unit.records) {
+                if (visible && !(0, scene_1.isBox)(e) && !visible(e, shift.x, shift.y))
+                    continue;
+                const next = { ...e, x: e.x + shift.x, y: e.y + shift.y };
+                changes.push(next);
+                if ((0, scene_1.isBox)(e))
+                    moved.set(e.id, next);
+            }
+        }
+        // Only clear containment that this gesture broke. Never adopt unrelated
+        // artwork or resize an ancestor merely because the boundary passed it.
+        for (let i = 0; i < changes.length; i++) {
+            const child = changes[i], g = (0, scene_1.meta)(child);
+            if (!g?.parent)
                 continue;
-            }
-            // Native coordinates are the unrotated rectangle's top-left. Moving
-            // its centre by half the growth preserves its actual rotated top edge.
-            const grown = { ...e, x: e.x + dx / 2, y: e.y + (dy - distance) / 2, height: e.height + distance };
-            changes.push((0, scene_1.patch)(grown, (0, patterns_1.insertRegion)(e, seam, distance, this.step ? this.mode : "empty")));
-        }
-        if (this.nesting.length) {
-            const next = new Map(changes.filter(scene_1.isBox).map((e) => [e.id, e]));
-            for (const [parent, child] of this.nesting) {
-                if (!(0, spatial_1.surrounds)(next.get(parent.id) || parent, next.get(child.id) || child)) {
-                    this.issue = {
-                        message: "This would push a rotated template out of its parent. Insert less space.",
-                        element: child,
-                    };
-                    return { changes: [], distance };
-                }
+            const parent = this.boxes.get(g.parent);
+            if (parent &&
+                (0, spatial_1.surrounds)(parent, this.boxes.get(child.id)) &&
+                !(0, spatial_1.surrounds)(moved.get(parent.id) || parent, child)) {
+                changes[i] = (0, scene_1.patch)({ ...child, locked: !!(g.linked || g.positionLocked || g.peers?.length) }, { parent: null });
             }
         }
-        return { changes, distance };
+        return { changes, distance, limit };
     }
 }
 exports.Expansion = Expansion;
@@ -2817,6 +3123,86 @@ function drawPattern(ctx, width, height, g, dark, zoom, clip) {
 }
 
 },
+"./push":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.PushChain = void 0;
+const contact_1 = require("./contact");
+const spatial_1 = require("./spatial");
+/**
+ * All translations are parallel. If A first moves after a units of growth and
+ * B is b units beyond A, reaching B costs a+b. The shortest such route to B
+ * gives the largest required translation, even when several objects reach it.
+ * Work in the original snapshot so dragging back reverses the exact same path.
+ */
+class PushChain {
+    constructor(source, others, axis) {
+        this.axis = axis;
+        this.moving = [];
+        this.reach = 0;
+        this.bodies = [source, ...others].map((unit) => ({
+            unit,
+            at: Infinity,
+            parts: unit.surfaces.map((e) => {
+                const shape = (0, contact_1.footprint)(e);
+                return { shape, ...(0, contact_1.extent)(shape, axis) };
+            }),
+        }));
+    }
+    // Only explore a little farther than the current drag. Reuse that solution
+    // across frames, including reversals and fine adjustments near an obstacle.
+    solve(distance) {
+        this.reach = Math.max(128, distance * 2);
+        this.moving = [];
+        this.stop = undefined;
+        for (const b of this.bodies)
+            b.at = Infinity;
+        const source = this.bodies[0];
+        source.at = 0;
+        const pending = new Set([source]);
+        while (pending.size) {
+            let first;
+            for (const b of pending)
+                if (!first || b.at < first.at)
+                    first = b;
+            pending.delete(first);
+            if (first.unit.lock) {
+                this.stop = first;
+                break;
+            }
+            this.moving.push(first);
+            for (const other of this.bodies) {
+                if (other.at <= first.at + spatial_1.EPS)
+                    continue;
+                // Only actual pairs of shapes can transmit a push. A group's empty
+                // interior and the white space between separate pen strokes are free.
+                for (const a of first.parts)
+                    for (const b of other.parts) {
+                        if (b.left >= a.right - spatial_1.EPS ||
+                            b.right <= a.left + spatial_1.EPS ||
+                            b.bottom <= a.top + spatial_1.EPS ||
+                            b.top - a.bottom >= Math.min(other.at, this.reach) - first.at)
+                            continue;
+                        const at = first.at + (0, contact_1.gap)(a.shape, b.shape, this.axis);
+                        if (at < this.reach && at < other.at) {
+                            other.at = at;
+                            pending.add(other);
+                        }
+                    }
+            }
+        }
+    }
+    resolve(request, step) {
+        if (request > this.reach)
+            this.solve(request);
+        const hit = this.stop && request > this.stop.at + spatial_1.EPS ? this.stop : undefined;
+        const distance = !hit ? request : step ? Math.floor((hit.at + spatial_1.EPS) / step) * step : hit.at;
+        return { distance, limit: hit?.unit.lock, moving: this.moving };
+    }
+}
+exports.PushChain = PushChain;
+
+},
 "./regions":function(module,exports,require){
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
@@ -3561,6 +3947,8 @@ class Session {
                 });
         };
         this.close = () => {
+            if (this.panelType === "pick")
+                this.toolbar.collapse();
             this.panelType = "";
             this.panel.hidden = true;
             this.panel.replaceChildren();
@@ -3568,14 +3956,8 @@ class Session {
             this.refresh();
         };
         this.reset = () => {
-            this.space.reset();
-            this.hold?.cancel();
-            this.disarm();
-            this.drag = null;
-            this.tap = null;
-            this.touches.clear();
-            this.restoreTouch();
-            this.select("");
+            this.clearMode("");
+            this.toolbar.collapse();
         };
         this.linkFrom = "";
         this.pixel = (e) => {
@@ -3591,6 +3973,8 @@ class Session {
             const target = e.target;
             if (this.space.down(e))
                 return;
+            if (!this.dock.contains(target) && !this.panel.contains(target))
+                this.toolbar.collapse();
             const grip = target.closest("[data-grip]")?.dataset.grip;
             if (!grip && this.layer.contains(target) && !target.classList.contains("stp-placing"))
                 return;
@@ -3631,7 +4015,7 @@ class Session {
             const selection = this.state.activeTool.type === "selection";
             const rel = b && (0, geometry_1.local)(b, start);
             const border = b && Math.min(rel.x, rel.y, b.width - rel.x, b.height - rel.y) * this.state.zoom.value < 9;
-            const edge = e.pointerType === "mouse" && selection && border && !(0, scene_1.meta)(b).positionLocked;
+            const edge = e.pointerType === "mouse" && selection && !(0, toolbar_1.tucked)(this) && border && !(0, scene_1.meta)(b).positionLocked;
             const box = grip ? handleBox : edge ? b : null;
             if (this.armed && e.pointerType === "touch" && this.state.penMode)
                 return;
@@ -3742,6 +4126,7 @@ class Session {
                         else
                             new Notice("The snap target changed. Please place the box again.");
                         this.disarm();
+                        this.toolbar.collapse();
                     }
                 }
                 else if (distance(p, d.pixel) > 1) {
@@ -3789,6 +4174,8 @@ class Session {
             if (this.drag?.id === e.pointerId) {
                 this.drag = null;
                 this.preview = [];
+                if (this.armed)
+                    this.reset();
                 this.refresh();
             }
         };
@@ -3825,6 +4212,9 @@ class Session {
         tool("move", "Drag to move", "move", () => { });
         this.tools.move.dataset.grip = "move";
         tool("zoom", "Zoom to template", "scan", (b) => (0, toolbar_1.zoomPaper)(this, b));
+        this.tools.zoom.classList.add("stp-zoom-toggle");
+        tool("editPaper", "Show template controls", "square-pen", () => (0, toolbar_1.showEditing)(this));
+        this.tools.editPaper.classList.add("stp-zoom-edit");
         tool("adjacent", "Add adjacent box", "panel-right-open", (b) => this.directions(b));
         tool("title", "Title line", "heading-1", (b) => this.scene.commit([(0, scene_1.patch)(b, { titleEnabled: !(0, scene_1.meta)(b).titleEnabled })]));
         tool("link", "Link contents", "link-2", (b) => {
@@ -3853,10 +4243,12 @@ class Session {
         tool("more", "More actions", "ellipsis", (b) => this.more(b));
         this.tools.border.classList.add("stp-border-button");
         this.dock = div(this.layer, "dock");
-        const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => { });
+        const launcher = button(this.dock, "Open template toolbar", "panels-top-left", () => this.toolbar.expand());
+        const grip = button(this.dock, "Drag toolbar", "grip-vertical", () => this.toolbar.collapse());
+        grip.title = "Drag to move · Tap to collapse";
         const create = button(this.dock, "Study templates", "panels-top-left", () => this.pick());
         this.space = new space_1.SpaceTool(this);
-        this.toolbar = new toolbar_1.Dock(this, grip, create);
+        this.toolbar = new toolbar_1.Dock(this, grip, create, launcher);
         this.eye = button(this.dock, "Hide all guides", "eye", () => this.plugin.toggle());
         this.hint = div(this.layer, "hintbar");
         this.hint.hidden = true;
@@ -3884,7 +4276,8 @@ class Session {
         listen(this.win, "pointercancel", this.cancelPointer);
         listen(this.win, "blur", this.reset, false);
         listen(root, "keydown", (e) => {
-            if (e.key === "Escape" && (this.selected || this.armed || this.panelType || this.drag)) {
+            if (e.key === "Escape" &&
+                (this.selected || this.armed || this.panelType || this.drag || !this.toolbar.collapsed)) {
                 this.reset();
                 e.stopPropagation();
             }
@@ -3914,11 +4307,14 @@ class Session {
         listen(this.layer, "lostpointercapture", (e) => this.space.cancelPointer(e));
         listen(this.win, "pagehide", () => {
             this.space.reset();
+            this.toolbar.collapse();
             this.flush();
         });
         listen(this.root.ownerDocument, "visibilitychange", () => {
-            if (this.root.ownerDocument.hidden)
+            if (this.root.ownerDocument.hidden) {
                 this.space.reset();
+                this.toolbar.collapse();
+            }
             this.flush();
         });
         const observer = new this.win.ResizeObserver(() => this.refresh());
@@ -3986,8 +4382,11 @@ class Session {
         const b = id && (this.preview.find((e) => e.id === id) || this.boxes.find((e) => e.id === id));
         const w = this.layer.clientWidth, h = this.layer.clientHeight;
         this.bar.hidden = !!this.linkFrom || !b || !!this.panelType || !!this.drag || !!this.armed;
+        const compact = (0, toolbar_1.tucked)(this);
+        this.bar.classList.toggle("stp-zoomed", compact);
         this.handles.hidden =
-            !!this.linkFrom ||
+            compact ||
+                !!this.linkFrom ||
                 !b ||
                 !this.selected ||
                 !!(0, scene_1.meta)(b)?.positionLocked ||
@@ -4006,7 +4405,7 @@ class Session {
                     overrides.set(e.id, { opacity: 0 });
             this.api.setElementRenderOverrides(overrides);
         }
-        (0, render_1.paint)(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line, this.space.drawing);
+        (0, render_1.paint)(this.canvas, s, this.boxes, compact ? "" : id, this.preview, this.plugin.hidden, this.drag?.snap?.line, this.space.drawing);
         this.space.paint();
         if (this.panelType) {
             this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
@@ -4015,6 +4414,16 @@ class Session {
         }
         if (!b)
             return;
+        if (compact) {
+            if (!this.bar.hidden) {
+                // Overlay the controls in the usable corner. Neither the full edit
+                // palette nor its collapsed form consumes any camera fitting space.
+                const inset = (0, toolbar_1.zoomInsets)(this.api);
+                at(this.bar, clamp(w - inset.right - this.bar.offsetWidth, w - this.bar.offsetWidth), clamp(inset.top, h - this.bar.offsetHeight));
+                this.toolbar.position();
+            }
+            return;
+        }
         const points = (0, render_1.coords)(b, s), g = (0, scene_1.meta)(b);
         const rect = (0, render_1.bounds)([points.nw, points.ne, points.sw, points.se]);
         if (!this.handles.hidden)
@@ -4067,6 +4476,20 @@ class Session {
         this.win.clearTimeout(this.hoverTimer);
         this.refresh();
     }
+    clearMode(selected) {
+        this.space.reset();
+        this.hold?.cancel();
+        this.disarm();
+        this.drag = null;
+        this.tap = null;
+        this.touches.clear();
+        this.restoreTouch();
+        this.select(selected);
+    }
+    prepareInsertion() {
+        this.clearMode(this.selected);
+        this.toolbar.expand();
+    }
     disarm() {
         this.armed = null;
         this.hint.hidden = true;
@@ -4077,14 +4500,15 @@ class Session {
         if (this.readOnly)
             return;
         const opened = this.panelType === "pick";
-        this.reset();
         if (opened)
-            return;
+            return this.reset();
+        this.clearMode("");
+        this.toolbar.expand();
         this.panel.hidden = false;
         this.panelType = "pick";
         (0, panels_1.picker)(this.panel, this.plugin.prefs, (item) => {
-            this.close();
             this.armed = item;
+            this.close();
             if (!this.state.penMode)
                 this.layer.classList.add("stp-placing");
             this.hint.hidden = false;
@@ -4414,6 +4838,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.SpaceTool = void 0;
 const expansion_1 = require("./expansion");
 const scene_1 = require("./scene");
+const borders_1 = require("./borders");
 const geometry_1 = require("./geometry");
 const render_1 = require("./render");
 const spatial_1 = require("./spatial");
@@ -4452,14 +4877,13 @@ class SpaceTool {
         this.trigger = key(s.dock, "Insert space", "unfold-vertical", () => this.active ? s.reset() : this.arm(this.mode));
         this.trigger.classList.add("stp-insert");
         this.arrow = key(s.dock, "Space mode", "chevron-down", () => {
-            const open = this.menu.hidden;
-            s.reset();
-            if (open) {
-                this.menu.hidden = false;
-                this.sync();
-                this.position();
-                s.refresh();
-            }
+            if (!this.menu.hidden)
+                return s.reset();
+            s.prepareInsertion();
+            this.menu.hidden = false;
+            this.sync();
+            this.position();
+            s.refresh();
         });
         this.arrow.classList.add("stp-mode-arrow");
         this.arrow.setAttribute("aria-haspopup", "menu");
@@ -4508,7 +4932,7 @@ class SpaceTool {
         const s = this.s;
         if (s.readOnly)
             return;
-        s.reset();
+        s.prepareInsertion();
         s.flush();
         if (this.mode !== mode) {
             s.plugin.prefs.spaceMode = mode;
@@ -4517,7 +4941,7 @@ class SpaceTool {
         this.active = true;
         s.layer.classList.add("stp-space-armed");
         s.hint.replaceChildren();
-        s.hint.textContent = name(mode) + " · Drag down";
+        s.hint.textContent = name(mode) + " · Drag down inside a template";
         const close = s.hint.ownerDocument.createElement("button");
         close.type = "button";
         close.className = "stp-tool";
@@ -4579,6 +5003,7 @@ class SpaceTool {
         if (!this.menu.hidden && !this.s.dock.contains(e.target)) {
             this.menu.hidden = true;
             this.sync();
+            this.s.toolbar.collapse();
             this.s.refresh();
         }
         if (!this.run || e.pointerId === this.run.id)
@@ -4625,7 +5050,12 @@ class SpaceTool {
         const pixel = s.pixel(e), start = (0, render_1.unproject)(pixel, s.state);
         const records = s.scene.all().slice();
         try {
-            const plan = new expansion_1.Expansion(records, start, this.mode);
+            const plan = new expansion_1.Expansion(records, start, this.mode, s.selected);
+            if (!plan.target) {
+                s.reset();
+                new Notice("Start inside a template to insert space.");
+                return true;
+            }
             this.run = {
                 id: e.pointerId,
                 pointer: e.pointerType,
@@ -4680,6 +5110,7 @@ class SpaceTool {
                 (x + dx >= -r && x + dx <= w + r && y + dy >= -r && y + dy <= h + r));
         };
         const r = d.plan.preview(raw * d.zoom < 2 ? 0 : raw, preview ? visible : undefined);
+        d.limit = r.limit;
         d.distance = r.distance;
         d.changes = r.changes;
         d.dirty = false;
@@ -4702,8 +5133,6 @@ class SpaceTool {
             this.compute(d);
             const problem = d.plan.issue;
             s.reset();
-            if (d.distance <= 0)
-                return true;
             if (problem) {
                 const el = problem.element;
                 new Notice(problem.message, 4200);
@@ -4731,6 +5160,15 @@ class SpaceTool {
             // Omit side-resize/capture options. This operation never repartitions ink.
             if (d.changes.length)
                 s.scene.commit(d.changes, "IMMEDIATELY");
+            if (d.limit) {
+                this.blocker = d.limit.element;
+                new Notice(d.limit.message);
+                this.timeout = s.win.setTimeout(() => {
+                    this.blocker = undefined;
+                    s.refresh();
+                }, 2600);
+                s.refresh();
+            }
         }
         catch (err) {
             s.reset();
@@ -4740,7 +5178,7 @@ class SpaceTool {
         return true;
     }
     autoScroll(d) {
-        if (d.plan.issue || this.distance(d) * d.zoom < 6)
+        if (d.plan.issue || d.limit || this.distance(d) * d.zoom < 6)
             return false;
         const s = this.s, r = d.pixel;
         const speed = (p, extent) => Math.max(-1, Math.min(0, (p - 48) / 48)) + Math.max(0, Math.min(1, (p - extent + 48) / 48));
@@ -4777,11 +5215,11 @@ class SpaceTool {
                 this.clearOverrides();
                 return;
             }
-            const overrides = new Map(), boxes = new Set(), preview = [];
+            const overrides = new Map(), boxes = new Map(), preview = [];
             const z = d.zoom, state = s.state;
             for (const e of d.changes) {
                 if ((0, scene_1.isBox)(e)) {
-                    boxes.add(e.id);
+                    boxes.set(e.id, e);
                     overrides.set(e.id, { opacity: 0 });
                     preview.push(e);
                     continue;
@@ -4798,6 +5236,11 @@ class SpaceTool {
                 const x = (e.x + state.scrollX) * z, y = (e.y + state.scrollY) * z, r = (e.width + e.height + 8) * z;
                 if (x + r >= 0 && y + r >= 0 && x - r <= state.width && y - r <= state.height)
                     preview.push(e);
+            }
+            for (const box of (0, borders_1.changedSeams)(s.boxes, boxes)) {
+                boxes.set(box.id, box);
+                overrides.set(box.id, { opacity: 0 });
+                preview.push(box);
             }
             for (const e of d.edges)
                 if (boxes.has(e.customData?.studyBorder?.owner))
@@ -4820,9 +5263,11 @@ class SpaceTool {
         if (!ctx || !w || !h)
             return;
         ctx.save();
-        const danger = d?.plan.issue?.element || this.blocker;
+        const danger = d?.plan.issue?.element || d?.limit?.element || this.blocker;
         if (d) {
-            const a = (0, render_1.project)(d.plan.boundary, s.state), b = (0, spatial_1.add)(a, (0, spatial_1.mul)(d.plan.axis, d.distance * z)), t = (0, spatial_1.mul)((0, spatial_1.normal)(d.plan.axis), Math.hypot(w, h) * 3);
+            const paper = d.plan.target;
+            const at = (x) => (0, render_1.project)((0, geometry_1.world)(paper, { x, y: d.plan.seam }), s.state);
+            const a = at(0), b = at(paper.width), shift = (0, spatial_1.mul)(d.plan.axis, d.distance * z);
             const line = (u, v) => {
                 ctx.moveTo(u.x, u.y);
                 ctx.lineTo(v.x, v.y);
@@ -4846,43 +5291,17 @@ class SpaceTool {
                 line(x, y);
                 ctx.stroke();
             };
-            const localCuts = [];
-            if (!danger)
-                for (const paper of s.preview) {
-                    const cut = d.plan.cuts.get(paper.id);
-                    if (cut === undefined)
-                        continue;
-                    const at = (x, y) => (0, render_1.project)((0, geometry_1.world)(paper, { x, y }), s.state);
-                    const u = at(0, cut), v = at(paper.width, cut);
-                    if ([u, v].every((point) => Math.abs((0, spatial_1.dot)(d.plan.axis, (0, spatial_1.add)(point, (0, spatial_1.mul)(a, -1)))) < 0.1) &&
-                        Math.cos(paper.angle) * d.plan.axis.y - Math.sin(paper.angle) * d.plan.axis.x > 0)
-                        continue;
-                    localCuts.push({ paper, u, v, x: at(0, cut + d.distance), y: at(paper.width, cut + d.distance) });
-                }
-            ctx.save();
-            for (const { paper } of localCuts) {
-                const start = (0, render_1.project)((0, geometry_1.world)(paper, { x: 0, y: 0 }), s.state);
-                ctx.beginPath();
-                ctx.rect(0, 0, w, h);
-                ctx.translate(start.x, start.y);
-                ctx.rotate(paper.angle);
-                ctx.rect(0, 0, paper.width * z, paper.height * z);
-                ctx.rotate(-paper.angle);
-                ctx.translate(-start.x, -start.y);
-                ctx.clip("evenodd");
-            }
-            strip((0, spatial_1.add)(a, t), (0, spatial_1.add)(a, (0, spatial_1.mul)(t, -1)), (0, spatial_1.add)(b, t), (0, spatial_1.add)(b, (0, spatial_1.mul)(t, -1)));
-            ctx.restore();
-            for (const { u, v, x, y } of localCuts)
-                strip(u, v, x, y);
+            strip(a, b, (0, spatial_1.add)(a, shift), (0, spatial_1.add)(b, shift));
             const count = d.plan.step ? Math.round(d.distance / d.plan.step) : 0;
             const value = d.plan.step
                 ? count + (count === 1 ? " line" : " lines")
                 : Math.round(d.distance * 10) / 10 + " units";
             const adjusted = Math.abs((0, spatial_1.dot)(d.plan.axis, (0, spatial_1.add)(d.plan.boundary, (0, spatial_1.mul)(d.start, -1)))) * z > 1;
             const note = this.note;
-            note.textContent = d.plan.issue?.message || (adjusted ? "Row protected · " : "") + "+ " + value;
-            note.classList.toggle("stp-warning", !!d.plan.issue);
+            note.textContent =
+                d.plan.issue?.message ||
+                    (d.limit ? "Lock limit · " : adjusted ? "Row protected · " : "") + "+ " + value;
+            note.classList.toggle("stp-warning", !!danger);
             note.hidden = false;
             note.style.left = limit(d.pixel.x + 22, w - note.offsetWidth) + "px";
             note.style.top = limit(d.pixel.y - note.offsetHeight - 32, h - note.offsetHeight) + "px";
@@ -5043,6 +5462,9 @@ exports.dockArea = dockArea;
 exports.dockPoint = dockPoint;
 exports.avoidStrip = avoidStrip;
 exports.paperTarget = paperTarget;
+exports.tucked = tucked;
+exports.showEditing = showEditing;
+exports.zoomInsets = zoomInsets;
 exports.zoomPaper = zoomPaper;
 const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
 // Normalise against the available travel, so right and bottom anchors survive
@@ -5090,7 +5512,7 @@ function avoidStrip(area, dock, strip) {
         .sort((a, b) => dist(a) - dist(b))[0] || dock);
 }
 class Dock {
-    constructor(session, grip, create) {
+    constructor(session, grip, create, launcher) {
         this.session = session;
         this.suppressClick = false;
         this.dispose = [];
@@ -5152,11 +5574,12 @@ class Dock {
         };
         grip.classList.add("stp-dock-grip");
         create.classList.add("stp-dock-create");
+        launcher.classList.add("stp-dock-launcher");
         const listen = (host, name, fn) => {
             host.addEventListener(name, fn, { capture: true });
             this.dispose.push(() => host.removeEventListener(name, fn, { capture: true }));
         };
-        for (const btn of [grip, create]) {
+        for (const btn of [grip, create, launcher]) {
             listen(btn, "pointerdown", this.down);
             listen(btn, "lostpointercapture", this.cancel);
             listen(btn, "contextmenu", (e) => e.preventDefault());
@@ -5171,6 +5594,22 @@ class Dock {
         listen(session.win, "pointerup", this.up);
         listen(session.win, "pointercancel", this.cancel);
         listen(session.win, "blur", this.cancel);
+    }
+    get collapsed() {
+        return this.session.dock.classList.contains("stp-collapsed");
+    }
+    collapse() {
+        const s = this.session;
+        if (this.collapsed || this.active || s.armed || s.space.engaged)
+            return;
+        s.dock.classList.add("stp-collapsed");
+        s.refresh();
+    }
+    expand() {
+        if (!this.collapsed)
+            return;
+        this.session.dock.classList.remove("stp-collapsed");
+        this.session.refresh();
     }
     area() {
         const { dock, layer, api } = this.session;
@@ -5235,23 +5674,35 @@ function paperTarget(box, available, widthMode) {
     return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - fullHeight) / 2, width, height };
 }
 const zooms = new WeakMap();
+function tucked(session) {
+    const zoom = zooms.get(session);
+    return !!zoom && zoom.id === session.selected && zoom.tucked;
+}
+function showEditing(session) {
+    const zoom = zooms.get(session);
+    if (zoom)
+        zoom.tucked = false;
+    session.refresh();
+}
+function zoomInsets(api) {
+    const ui = api.getViewportOffsets?.({ padding: 8 }) || {};
+    return {
+        left: Math.max(8, ui.left || 0),
+        top: Math.max(8, ui.top || 0),
+        right: Math.max(8, ui.right || 0),
+        bottom: Math.max(8, ui.bottom || 0),
+    };
+}
 function setZoomHint(session) {
     const zoom = zooms.get(session);
     session.tools.zoom.title = zoom && !zoom.width ? "Fit template width" : "Fit whole template";
 }
 function zoomPaper(session, box) {
-    const { api, bar, layer } = session;
+    const { api, layer } = session;
     if (!api || api.isDestroyed || !box || session.readOnly)
         return;
-    const ui = api.getViewportOffsets?.() || {};
     const w = layer.clientWidth, h = layer.clientHeight;
-    const extra = h >= 480 ? Math.min(w / 3, bar.offsetWidth + 32) : 0;
-    const offsets = {
-        left: Math.max(24, ui.left || 0),
-        top: Math.max(24, ui.top || 0),
-        right: Math.max(24, ui.right || 0) + extra,
-        bottom: Math.max(74, ui.bottom || 0),
-    };
+    const offsets = zoomInsets(api);
     const width = w - offsets.left - offsets.right, height = h - offsets.top - offsets.bottom;
     if (width < 1 || height < 1)
         return;
@@ -5268,8 +5719,9 @@ function zoomPaper(session, box) {
         const scrollY = (offsets.top + height / 2) / z - target.y - target.height / 2;
         api.updateScene({ appState: { scrollX, scrollY, zoom: { value: z } }, captureUpdate: "NEVER" });
     }
-    zooms.set(session, { id: box.id, width: fullWidth });
+    zooms.set(session, { id: box.id, width: fullWidth, tucked: true });
     setZoomHint(session);
+    session.refresh();
 }
 
 }};

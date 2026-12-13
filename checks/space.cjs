@@ -70,7 +70,7 @@ require("./harness.cjs")((p) =>
       assert.deepEqual(once[1], a);
       assert.equal(once[0].height, 401);
       assert.equal(once[2].y, b.y + 71);
-      assert.equal(once[3].y, loose.y + 71);
+      assert.deepEqual(once[3], loose);
       assert.deepEqual(meta(once[0]).ids, [a.id, b.id]);
       assert.equal(meta(once[0]).expansionRegions[0].mode, "empty");
       for (const i of [1, 2, 3])
@@ -103,8 +103,12 @@ require("./harness.cjs")((p) =>
       );
       assert.deepEqual(meta(restored[0]), meta(twice[0]));
       await tap("Insert space");
-      await finger("touchStart", [[690, 260]]);
-      await finger("touchMove", [[690, 293]]);
+      await drag(690, 260, 0, 80);
+      assert.match((await status())[2], /inside a template/i);
+      assert.deepEqual(signature(await scene()), signature(twice));
+      await tap("Insert space");
+      await finger("touchStart", [[490, 260]]);
+      await finger("touchMove", [[490, 293]]);
       await wait();
       assert.match((await status())[6], /1 line/);
       await finger("touchEnd", []);
@@ -154,16 +158,16 @@ require("./harness.cjs")((p) =>
       assert.equal((await scene())[0].height, twice[0].height);
       assert.match((await status())[2], /drawing changed/i);
       await tap("Insert space");
-      await p.mouse.move(665, 620);
+      await p.mouse.move(490, 620);
       await p.mouse.down();
-      await p.mouse.move(665, 785);
+      await p.mouse.move(490, 785);
       await p.waitForTimeout(270);
       assert.ok(await p.evaluate(() => api.getAppState().scrollY < 0));
       await p.keyboard.press("Escape");
       await p.mouse.up();
       assert.equal((await scene())[0].height, twice[0].height);
       console.log(
-        "Space preview, canvas shifts, pen, touch, undo, locks, restore, cancellation and scrolling passed",
+        "Local preview, bare canvas, pen, touch, undo, locks, restore, cancellation and scrolling passed",
       );
     } catch (error) {
       console.log(

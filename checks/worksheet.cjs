@@ -41,18 +41,18 @@ require("./harness.cjs")((p) =>
     await drag(230, 289, 8, 70);
     const [a, b] = await boxes();
     assert.equal(a.height, left.height + 64);
-    assert.equal(b.height, right.height + 64);
+    assert.deepEqual(b, right);
     assert.deepEqual(meta(a).peers, [b.id]);
     assert.equal(meta(a).expansionRegions[0].mode, "ruled");
-    assert.equal(meta(b).expansionRegions[0].mode, "empty");
-    assert.equal((await dividers()).length, 6);
+    // The extended part of the left box's right edge is now exposed.
+    assert.equal((await dividers()).length, 7);
     const after = await typed("text");
     for (let i = 0; i < 2; i++) {
-      assert.equal(after[i].y, before[i].y + 64);
+      assert.equal(after[i].y, before[i].y + (i === 0 ? 64 : 0));
       assert.equal(after[i].text, before[i].text);
       assert.equal(after[i].fontSize, before[i].fontSize);
     }
-    assert.equal((await typed("rectangle")).find((e) => !meta(e)).y, 326);
+    assert.equal((await typed("rectangle")).find((e) => !meta(e)).y, 262);
     await undo();
     assert.deepEqual(signature(await scene()), signature(original));
     await p.evaluate(() => api.history.redo());
@@ -95,7 +95,7 @@ require("./harness.cjs")((p) =>
     });
     assert.deepEqual(exported, [true, false]);
     console.log(
-      "Hidden dividers, mixed pitch, offscreen notes, text, overlays, copies, presets and undo passed",
+      "Hidden dividers, fixed grid, stationary offscreen notes, text, overlays, copies, presets and undo passed",
     );
   }),
 );

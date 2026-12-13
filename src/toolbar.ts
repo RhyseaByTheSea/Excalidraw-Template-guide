@@ -74,14 +74,16 @@ export class Dock {
     private session: any,
     grip: HTMLElement,
     create: HTMLElement,
+    launcher: HTMLElement,
   ) {
     grip.classList.add("stp-dock-grip");
     create.classList.add("stp-dock-create");
+    launcher.classList.add("stp-dock-launcher");
     const listen = (host: EventTarget, name: string, fn: EventListener) => {
       host.addEventListener(name, fn, { capture: true });
       this.dispose.push(() => host.removeEventListener(name, fn, { capture: true }));
     };
-    for (const btn of [grip, create]) {
+    for (const btn of [grip, create, launcher]) {
       listen(btn, "pointerdown", this.down);
       listen(btn, "lostpointercapture", this.cancel);
       listen(btn, "contextmenu", (e) => e.preventDefault());
@@ -96,6 +98,20 @@ export class Dock {
     listen(session.win, "pointerup", this.up);
     listen(session.win, "pointercancel", this.cancel);
     listen(session.win, "blur", this.cancel);
+  }
+  get collapsed() {
+    return this.session.dock.classList.contains("stp-collapsed");
+  }
+  collapse() {
+    const s = this.session;
+    if (this.collapsed || this.active || s.armed || s.space.engaged) return;
+    s.dock.classList.add("stp-collapsed");
+    s.refresh();
+  }
+  expand() {
+    if (!this.collapsed) return;
+    this.session.dock.classList.remove("stp-collapsed");
+    this.session.refresh();
   }
   private area(): Rect {
     const { dock, layer, api } = this.session;
@@ -212,24 +228,35 @@ export function paperTarget(box: Rect & { angle: number }, available: Size, widt
   const height = widthMode ? Math.min(fullHeight, (width * available.height) / available.width) : fullHeight;
   return { x: box.x + (box.width - width) / 2, y: box.y + (box.height - fullHeight) / 2, width, height };
 }
-const zooms = new WeakMap<object, { id: string; width: boolean }>();
+const zooms = new WeakMap<object, { id: string; width: boolean; tucked: boolean }>();
+export function tucked(session: any) {
+  const zoom = zooms.get(session);
+  return !!zoom && zoom.id === session.selected && zoom.tucked;
+}
+export function showEditing(session: any) {
+  const zoom = zooms.get(session);
+  if (zoom) zoom.tucked = false;
+  session.refresh();
+}
+export function zoomInsets(api: any): Insets {
+  const ui = api.getViewportOffsets?.({ padding: 8 }) || {};
+  return {
+    left: Math.max(8, ui.left || 0),
+    top: Math.max(8, ui.top || 0),
+    right: Math.max(8, ui.right || 0),
+    bottom: Math.max(8, ui.bottom || 0),
+  };
+}
 function setZoomHint(session: any) {
   const zoom = zooms.get(session);
   session.tools.zoom.title = zoom && !zoom.width ? "Fit template width" : "Fit whole template";
 }
 export function zoomPaper(session: any, box: any) {
-  const { api, bar, layer } = session;
+  const { api, layer } = session;
   if (!api || api.isDestroyed || !box || session.readOnly) return;
-  const ui = api.getViewportOffsets?.() || {};
   const w = layer.clientWidth,
     h = layer.clientHeight;
-  const extra = h >= 480 ? Math.min(w / 3, bar.offsetWidth + 32) : 0;
-  const offsets = {
-    left: Math.max(24, ui.left || 0),
-    top: Math.max(24, ui.top || 0),
-    right: Math.max(24, ui.right || 0) + extra,
-    bottom: Math.max(74, ui.bottom || 0),
-  };
+  const offsets = zoomInsets(api);
   const width = w - offsets.left - offsets.right,
     height = h - offsets.top - offsets.bottom;
   if (width < 1 || height < 1) return;
@@ -244,6 +271,7 @@ export function zoomPaper(session: any, box: any) {
     const scrollY = (offsets.top + height / 2) / z - target.y - target.height / 2;
     api.updateScene({ appState: { scrollX, scrollY, zoom: { value: z } }, captureUpdate: "NEVER" });
   }
-  zooms.set(session, { id: box.id, width: fullWidth });
+  zooms.set(session, { id: box.id, width: fullWidth, tucked: true });
   setZoomHint(session);
+  session.refresh();
 }

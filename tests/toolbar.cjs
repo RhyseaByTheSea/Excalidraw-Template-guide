@@ -1,6 +1,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Dock, dockArea, dockPoint, avoidStrip, paperTarget, zoomPaper } = require("../build/toolbar.js");
+const {
+  Dock,
+  dockArea,
+  dockPoint,
+  avoidStrip,
+  paperTarget,
+  zoomPaper,
+  tucked,
+  showEditing,
+} = require("../build/toolbar.js");
 
 test("toolbar stays in the usable area in landscape and narrow split panes", () => {
   for (const pane of [
@@ -37,8 +46,10 @@ test("toolbar drag threshold, saved relative position, cancellation and cleanup"
   const win = new EventTarget();
   const button = () =>
     Object.assign(new EventTarget(), { classList: { add() {}, remove() {} }, setPointerCapture() {} });
+  const classes = new Set();
   const create = button(),
-    grip = button();
+    grip = button(),
+    launcher = button();
   let saves = 0,
     clicks = 0;
   const s = {
@@ -49,13 +60,27 @@ test("toolbar drag threshold, saved relative position, cancellation and cleanup"
         saves++;
       },
     },
-    dock: { ...button(), offsetLeft: 340, offsetTop: 190, offsetWidth: 200, offsetHeight: 50, style: {} },
+    dock: {
+      ...button(),
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+      },
+      offsetLeft: 340,
+      offsetTop: 190,
+      offsetWidth: 200,
+      offsetHeight: 50,
+      style: {},
+    },
     bar: { hidden: true },
     api: {},
+    refresh() {},
+    space: { engaged: false },
     win,
     layer: { clientWidth: 800, clientHeight: 700 },
   };
-  const dock = new Dock(s, grip, create);
+  const dock = new Dock(s, grip, create, launcher);
   create.addEventListener("click", () => clicks++);
   const send = (el, type, x, y) =>
     el.dispatchEvent(
@@ -86,10 +111,30 @@ test("toolbar drag threshold, saved relative position, cancellation and cleanup"
   send(win, "pointercancel", 500, 0);
   assert.equal(s.dock.style.left, "348px");
   assert.equal(saves, 1);
+  s.space.engaged = true;
+  dock.collapse();
+  assert.equal(dock.collapsed, false);
+  s.space.engaged = false;
+  s.armed = {};
+  dock.collapse();
+  assert.equal(dock.collapsed, false);
+  s.armed = null;
+  dock.collapse();
+  assert.equal(dock.collapsed, true);
+  dock.expand();
+  send(grip, "pointerdown", 0, 0);
+  dock.collapse();
+  assert.equal(dock.collapsed, false);
+  send(win, "pointerup", 0, 0);
+  dock.collapse();
+  send(launcher, "pointerdown", 0, 0);
+  send(win, "pointerup", 20, 0);
+  assert.equal(dock.collapsed, true);
+  assert.equal(saves, 2);
   dock.destroy();
   send(grip, "pointerdown", 0, 0);
   send(win, "pointerup", 12, 10);
-  assert.equal(saves, 1);
+  assert.equal(saves, 2);
 });
 
 test("fit-width uses the top of a long page and accounts for rotated extents", () => {
@@ -111,21 +156,33 @@ test("zoom toggles the camera only and starts fresh when the paper changes", () 
   const b = Object.freeze({ id: "large", x: 20, y: 50, width: 250, height: 1800, angle: 0 });
   const calls = [];
   const s = {
-    api: { setViewport: (e) => calls.push(e), getViewportOffsets: () => ({ top: 78 }) },
+    selected: b.id,
+    refresh() {},
+    api: {
+      setViewport: (e) => calls.push(e),
+      getViewportOffsets: ({ padding }) => {
+        assert.equal(padding, 8);
+        return { top: 78 };
+      },
+    },
     bar: { offsetWidth: 102 },
     layer: { clientWidth: 1100, clientHeight: 820 },
     tools: { zoom: {} },
   };
   zoomPaper(s, b);
+  assert.ok(tucked(s));
   zoomPaper(s, b);
+  showEditing(s);
+  assert.equal(tucked(s), false);
   zoomPaper(s, b);
+  assert.ok(tucked(s));
   zoomPaper(s, { ...b, id: "different" });
   assert.equal(calls[0].target.height, b.height);
   assert.ok(calls[1].target.height < b.height);
   assert.deepEqual(calls[0], calls[2]);
   assert.deepEqual(calls[0], calls[3]);
   assert.equal(calls[0].offsets.top, 78);
-  assert.ok(calls[0].offsets.right > 102);
+  assert.deepEqual(calls[0].offsets, { top: 78, left: 8, right: 8, bottom: 8 });
   assert.equal(calls[0].fit, "contain");
   assert.equal(calls[0].lock, undefined);
 });
