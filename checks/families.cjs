@@ -1,9 +1,9 @@
 const assert = require("node:assert/strict");
 const meta = (b) => b.customData.studyTemplate;
 require("./harness.cjs")((p) =>
-  require("./integrate.cjs")(p, async ({ tap, wait, drag, grip, scene }) => {
+  require("./integrate.cjs")(p, async ({ tap, wait, drag, grip, scene, hold }) => {
     const select = async (x, y) => {
-      await p.touchscreen.tap(x, y);
+      await hold(x, y);
       await wait();
     };
     const undo = async () => {
@@ -68,7 +68,8 @@ require("./harness.cjs")((p) =>
       await more("Unlink entire family");
       for (const item of await scene()) assert.deepEqual(meta(item).peers, []);
       await tap("Link boxes");
-      await select(475, 250);
+      await p.touchscreen.tap(475, 250);
+      await wait();
       assert.equal(meta((await scene())[0]).peers[0], b.id);
       await select(230, 235);
       await more("Unlink box");
@@ -87,28 +88,28 @@ require("./harness.cjs")((p) =>
       await tap("Blank box");
       await drag(95, 120, 730, 440);
       items = await scene();
-      const outer = items[5];
-      assert.equal(meta(items[4]).parent, outer.id);
+      const outer = items[0];
+      assert.equal(meta(items[5]).parent, outer.id);
       await select(670, 245);
       await tap("Select parent");
       assert.equal(await p.evaluate(() => s.selected), outer.id);
       await grip("move", 30, 20);
       items = await scene();
-      assert.equal(items[0].x, 170);
-      assert.equal(items[4].x, 610);
+      assert.equal(items[1].x, 170);
+      assert.equal(items[5].x, 610);
       await undo();
       await select(659, 230);
       await grip("move", 160, 0);
       items = await scene();
-      assert.equal(meta(items[4]).parent, null);
-      assert.equal(meta(items[1]).parent, null);
+      assert.equal(meta(items[5]).parent, null);
+      assert.equal(meta(items[2]).parent, null);
       await undo();
       await select(654, 265);
       await tap("Lock position");
       await select(120, 460);
       await grip("move", 40, 20);
-      assert.equal((await scene())[5].x, 95);
-      assert.equal(await p.evaluate(() => s.selected), items[4].id);
+      assert.equal((await scene())[0].x, 95);
+      assert.equal(await p.evaluate(() => s.selected), items[5].id);
       const restored = await p.evaluate(async () => {
         const el = api.getSceneElements();
         const options = {
@@ -132,8 +133,8 @@ require("./harness.cjs")((p) =>
           throw Error("Unexpected export overlay");
         return ExcalidrawLib.restoreElements(JSON.parse(JSON.stringify(el)), null);
       });
-      assert.equal(meta(restored[4]).parent, outer.id);
-      assert.equal(meta(restored[4]).peers[0], b.id);
+      assert.equal(meta(restored[5]).parent, outer.id);
+      assert.equal(meta(restored[5]).peers[0], b.id);
       console.log(
         "Family controls, adjacency, snapping, nesting, locks, undo, redo, scene restore and exports passed",
       );

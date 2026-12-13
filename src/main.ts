@@ -12,6 +12,8 @@ class StudyTemplates extends Plugin {
       snap: true,
       sensitivity: 14,
       linkOnCreate: true,
+      splitInk: true,
+      holdDelay: 500,
       recent: [],
       favorites: [],
       presets: [],
@@ -37,6 +39,7 @@ class StudyTemplates extends Plugin {
               );
             toggle("Link contents on creation", "linkOnCreate");
             toggle("Magnetic snapping", "snap");
+            toggle("Split strokes at template edges", "splitInk");
             new Setting(host)
               .setName("Snap distance")
               .setDesc("Screen pixels at any zoom level")
@@ -47,6 +50,19 @@ class StudyTemplates extends Plugin {
                   .setDynamicTooltip()
                   .onChange((v) => {
                     prefs.sensitivity = v;
+                    save();
+                  }),
+              );
+            new Setting(host)
+              .setName("Finger hold to select")
+              .setDesc("Milliseconds. Keep this longer than Gesture Control’s maximum tap duration.")
+              .addSlider((s) =>
+                s
+                  .setLimits(400, 1000, 50)
+                  .setValue(prefs.holdDelay)
+                  .setDynamicTooltip()
+                  .onChange((v) => {
+                    prefs.holdDelay = v;
                     save();
                   }),
               );

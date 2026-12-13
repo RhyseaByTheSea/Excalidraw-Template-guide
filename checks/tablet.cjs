@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 require("./harness.cjs")((p) =>
-  require("./integrate.cjs")(p, async ({ tap, scene, wait, drag }) => {
+  require("./integrate.cjs")(p, async ({ tap, scene, wait, drag, hold }) => {
     const c = await p.context().newCDPSession(p);
     const finger = async (type, points) =>
       c.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
@@ -56,12 +56,16 @@ require("./harness.cjs")((p) =>
       (await scene()).map((e) => [e.type, e.customData?.studyTemplate.ids, e.id]),
       await p.evaluate(() => api.getAppState().penMode),
     );
-    assert.deepEqual((await scene())[0].customData.studyTemplate.ids, [(await scene())[2].id]);
-    await p.touchscreen.tap(370, 255);
+    assert.deepEqual((await scene())[0].customData.studyTemplate.ids, [
+      (await scene())[1].id,
+      (await scene())[3].id,
+    ]);
+    await hold(370, 255);
     await wait();
     await tdrag(620, 520, 720, 605);
     assert.equal((await scene())[0].width, 500);
-    assert.equal((await scene())[1].width, 430);
+    assert.equal((await scene())[1].width, 462.5);
+    assert.equal((await scene())[2].width, 60);
     console.log(
       "touch scale",
       (await scene()).map((e) => [e.type, e.width]),
@@ -74,7 +78,7 @@ require("./harness.cjs")((p) =>
     );
     await p.evaluate(() => api.history.undo());
     await wait();
-    assert.equal((await scene()).length, 2);
+    assert.equal((await scene()).length, 3);
     console.log(
       "undo ink",
       (await scene()).map((e) => [e.type, e.width, e.customData?.studyTemplate.ids]),
@@ -104,7 +108,7 @@ require("./harness.cjs")((p) =>
         api.getAppState().scrollX,
       ]),
     );
-    assert.equal((await scene()).length, 3);
+    assert.equal((await scene()).length, 4);
     await p.evaluate(() =>
       api.updateScene({
         appState: { theme: "dark", zoom: { value: 1.5 }, scrollX: 10, scrollY: -5 },
@@ -127,6 +131,6 @@ require("./harness.cjs")((p) =>
     await tap("Study templates");
     await tap("Blank box");
     await stroke(180, 140, 340, 210);
-    assert.equal((await scene())[3].customData.studyTemplate.pattern, "blank");
+    assert.equal((await scene())[4].customData.studyTemplate.pattern, "blank");
   }),
 );

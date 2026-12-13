@@ -214,3 +214,58 @@
 .stp-strip.stp-wide {
   max-width: calc(100% - 16px);
 }
+.stp-layer .stp-border-button {
+  position: relative;
+}
+.stp-border-button::after {
+  content: "";
+  position: absolute;
+  bottom: 3px;
+  width: 24px;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--stp-border);
+  box-shadow: 0 0 0 1px var(--stp-edge);
+}
+.stp-order {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 6px 12px 12px;
+}
+.stp-order .stp-tool,
+.stp-sheet .stp-order-item {
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  justify-content: flex-start;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: normal;
+}
+.stp-order .stp-tool {
+  background: var(--stp-subtle);
+  min-height: 44px;
+}
+.stp-order .stp-tool:disabled {
+  opacity: 0.45;
+}
+.stp-order .stp-tool svg {
+  flex-shrink: 0;
+}
+.stp-sheet .stp-order-item {
+  font-size: 13px;
+}
+.stp-layer .stp-item .stp-choice {
+  min-width: 0;
+  gap: 6px;
+}
+.stp-layer .stp-item .stp-choice .stp-thumb {
+  flex-basis: 52px;
+}
+@media (max-width: 420px) {
+  .stp-layer .stp-item .stp-choice .stp-thumb {
+    flex-basis: 36px;
+    min-width: 32px;
+  }
+}

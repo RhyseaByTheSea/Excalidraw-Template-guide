@@ -84,12 +84,12 @@ function thumbnail(parent: HTMLElement, item: Item) {
   );
   ctx.restore();
   if (item.border.strokeColor !== "transparent") {
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 4;
     ctx.strokeStyle = dark ? "#929aab" : "#9da6b4";
     ctx.setLineDash(
       item.border.strokeStyle === "dashed" ? [12, 8] : item.border.strokeStyle === "dotted" ? [3, 7] : [],
     );
-    ctx.strokeRect(1, 1, c.width - 2, c.height - 2);
+    ctx.strokeRect(2, 2, c.width - 4, c.height - 4);
   }
 }
 
@@ -101,6 +101,7 @@ export function picker(
   close: Save,
   current?: Item,
   show?: (item: Item) => void,
+  fit?: (item: Item) => void,
 ) {
   const panel = sheet(host, current ? "Choose adjacent paper" : "Study templates", close);
   const nav = el(panel, "div", "tabs");
@@ -137,6 +138,12 @@ export function picker(
     });
     glyph(star, "M12 2l3 6.5 7 1-5 5 1 7-6-3.5-6 3.5 1-7-5-5 7-1Z");
     star.setAttribute("aria-pressed", String(fav));
+    if (fit) {
+      const expand = button(r, "icon", "Fit " + item.name + " to screen", "", () =>
+        fit({ ...item, g: { ...item.g }, border: { ...item.border } }),
+      );
+      glyph(expand, "M3 9V4h5M16 4h5v5M21 15v5h-5M8 20H3v-5M8 9h8v6H8z");
+    }
     if (removable) {
       const remove = button(r, "icon", "Delete preset " + item.name, "", () => {
         r.replaceChildren();
@@ -417,6 +424,7 @@ export function settings(
         delete g.baseW;
         delete g.baseH;
         delete g.owner;
+        delete g.edgeInk;
         delete g.parent;
         delete g.peers;
         delete g.apart;

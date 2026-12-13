@@ -1,6 +1,10 @@
+import { Hold } from "./hold";
+import { logical } from "./borders";
+import { borderPanel } from "./border-panel";
+import { fitBounds, topAt, layerMove } from "./layers";
 import { Layout } from "./layout";
 import { catalog } from "./patterns";
-import { adjacent, blocked, center } from "./spatial";
+import { adjacent, blocked, center, surrounds } from "./spatial";
 import { contains, local } from "./geometry";
 import { Scene, meta, patch, isBox, own, captureNew } from "./scene";
 import { paint, coords, bounds, unproject } from "./render";
@@ -39,6 +43,7 @@ function button(parent: HTMLElement, title: string, icon: string, run: () => voi
 }
 
 export class Session {
+  hold: Hold;
   file: any;
   scene: Scene;
   win: Window;
@@ -63,6 +68,7 @@ export class Session {
   last: Point;
   touches = new Set<number>();
   editVersion: number;
+  masked = "";
   panelType = "";
   lastTool = "";
   lastPaint = "";
@@ -96,8 +102,17 @@ export class Session {
   ) {
     this.file = view.file;
     this.scene = new Scene(view, api, ea);
+    this.scene.beforeUpdate = (ids) => ids.forEach((id) => this.known.add(id));
     this.win = root.ownerDocument.defaultView;
     this.layer = div(root, "layer");
+    this.hold = new Hold(
+      root,
+      api,
+      () => this.plugin.prefs.holdDelay,
+      (id) => {
+        if (!this.readOnly && this.scene.get(id)) this.select(id);
+      },
+    );
     this.canvas = root.ownerDocument.createElement("canvas");
     this.canvas.className = "stp-paper";
     this.layer.appendChild(this.canvas);
@@ -129,16 +144,22 @@ export class Session {
       const layout = new Layout(this.scene.all());
       layout.toggleContents(b.id);
       const next = layout.get(b.id);
-      this.scene.commit(layout.changes);
+      this.scene.commit(
+        layout.changes,
+        "IMMEDIATELY",
+        [],
+        meta(next).linked ? { targets: [b.id], split: this.plugin.prefs.splitInk } : {},
+      );
       new Notice(
         meta(next).linked
-          ? "Linked " + meta(next).ids.length + " items. New enclosed strokes will join automatically."
+          ? "Link contents is on. New strokes follow the front template."
           : "Contents unlinked",
         2000,
       );
     });
     tool("family", "Link boxes", "combine", (b) => this.startLink(b));
     tool("parent", "Select parent", "corner-left-up", (b) => this.select(meta(b).parent));
+    tool("border", "Border style", "palette", (b) => this.borders(b));
     tool("settings", "Guide settings", "sliders-horizontal", (b) => this.edit(b));
     tool("eye", "Hide guides", "eye", (b) => this.scene.commit([patch(b, { visible: !meta(b).visible })]));
     tool("copy", "Duplicate template", "copy", (b) => {
@@ -151,6 +172,7 @@ export class Session {
       this.scene.commit(l.changes);
     });
     tool("more", "More actions", "ellipsis", (b) => this.more(b));
+    this.tools.border.classList.add("stp-border-button");
     this.dock = div(this.layer, "dock");
     button(this.dock, "Study templates", "panels-top-left", () => this.pick());
     this.eye = button(this.dock, "Hide all guides", "eye", () => this.plugin.toggle());
@@ -190,22 +212,26 @@ export class Session {
       },
       false,
     );
+    listen(this.win, "pagehide", () => this.flush());
+    listen(this.root.ownerDocument, "visibilitychange", () => this.flush());
     const observer = new (this.win as any).ResizeObserver(() => this.refresh());
     observer.observe(root);
     this.disposers.push(() => observer.disconnect());
     this.disposers.push(api.onChange(this.changed));
     if (api.onScrollChange) this.disposers.push(api.onScrollChange(() => this.refresh()));
-    this.known = new Set(this.scene.all().map((e) => e.id));
+    this.known = new Set(this.api.getSceneElementsIncludingDeleted().map((e) => e.id));
     this.changed(this.scene.all(), api.getAppState());
     this.visibility();
   }
   destroy() {
     this.touches.clear();
+    if (this.masked && !this.api.isDestroyed) this.api.setElementRenderOverrides?.(new Map());
     this.restoreTouch();
     this.disposers.forEach((f) => f?.());
     this.win.cancelAnimationFrame(this.frame);
-    this.win.cancelAnimationFrame(this.autoFrame);
+    this.autoFrame = 0;
     this.win.clearTimeout(this.hoverTimer);
+    this.hold.destroy();
     this.ea.destroy();
     this.layer.remove();
   }
@@ -224,19 +250,16 @@ export class Session {
 
     const boxes = elements.filter(isBox).map(own);
     const linking = boxes.some((b) => meta(b).linked);
-    let newIds = false;
-    if (linking) {
-      for (const e of elements)
-        if (!e.isDeleted && !this.known.has(e.id)) {
-          newIds = true;
-          if (!isBox(e)) this.fresh.add(e.id);
-        }
-    } else this.fresh.clear();
-    if (elements.length !== this.known.size || newIds || linking !== this.boxes.some((b) => meta(b).linked))
-      this.known = new Set(elements.map((e) => e.id));
+    for (const e of elements)
+      if (!e.isDeleted && !this.known.has(e.id)) {
+        this.known.add(e.id);
+        if (linking && !isBox(e) && !e.customData?.studyBorder) this.fresh.add(e.id);
+      }
+    if (!linking) this.fresh.clear();
     this.boxes = boxes;
     if (this.fresh.size && !s.newElement && !s.multiElement && !s.editingTextElement) this.scheduleCapture();
-    const key = boxes.map((b) => b.id + ":" + b.versionNonce).join(",");
+    const key =
+      (this.selected ? elements.length + "#" : "") + boxes.map((b) => b.id + ":" + b.versionNonce).join(",");
     const viewport = [s.scrollX, s.scrollY, s.zoom.value, s.theme, s.viewModeEnabled, s.width, s.height].join(
       "/",
     );
@@ -252,24 +275,28 @@ export class Session {
   };
   scheduleCapture() {
     if (this.autoFrame) return;
-    this.autoFrame = this.win.requestAnimationFrame(() => {
-      this.autoFrame = 0;
-      const s = this.state;
-      if (
-        !this.fresh.size ||
-        s.newElement ||
-        s.multiElement ||
-        s.editingTextElement ||
-        s.isLoading ||
-        this.readOnly
-      )
-        return;
-      const changes = captureNew(this.scene.all(), this.scene.boxes(), this.fresh);
-      this.fresh.clear();
-      // Metadata follows the native stroke, without adding a second user undo step.
-      this.scene.commit(changes, "NEVER");
+    this.autoFrame = 1;
+    // The editor appends the final pressure sample during pointer-up.
+    // Flush after it completes but before the next input task.
+    queueMicrotask(() => {
+      if (this.autoFrame) {
+        this.autoFrame = 0;
+        this.flush();
+      }
     });
   }
+  flush() {
+    if (!this.fresh.size || this.readOnly || this.api.isDestroyed || this.api !== this.view.excalidrawAPI)
+      return;
+    const s = this.state;
+    if (s.newElement || s.multiElement || s.editingTextElement || s.isLoading) return;
+    const fresh = this.fresh;
+    this.fresh = new Set();
+    const current = this.scene.all();
+    const changes = captureNew(current, this.scene.boxes(), fresh);
+    this.scene.commit(changes, "NEVER", [], { fresh, split: this.plugin.prefs.splitInk });
+  }
+
   refresh = () => {
     if (!this.frame)
       this.frame = this.win.requestAnimationFrame(() => {
@@ -293,6 +320,17 @@ export class Session {
       !!meta(b)?.positionLocked ||
       !!this.panelType ||
       !!this.armed;
+    const editing = this.panelType === "borders" || this.panelType === "edit";
+    const mask = editing ? this.preview.map((e) => e.id).join(",") : "";
+    if (mask !== this.masked && this.api.setElementRenderOverrides) {
+      this.masked = mask;
+      const affected = new Set(mask ? this.preview.map((e) => e.id) : []);
+      const overrides = new Map();
+      for (const e of this.scene.all())
+        if (affected.has(e.id) || affected.has(e.customData?.studyBorder?.owner))
+          overrides.set(e.id, { opacity: 0 });
+      this.api.setElementRenderOverrides(overrides);
+    }
     paint(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line);
     if (this.panelType) {
       this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
@@ -310,14 +348,17 @@ export class Session {
       }
     if (this.bar.hidden) return;
     this.tools.move.hidden = !!g.positionLocked;
+    this.tools.border.style.setProperty("--stp-border", logical(b).strokeColor);
     this.tools.parent.hidden = !g.parent || !this.boxes.some((e) => e.id === g.parent);
     this.tools.family.setAttribute("aria-pressed", String(!!g.peers?.length));
-    const tag = [g.linked, g.visible, g.positionLocked, g.ids.length].join("-");
+    const liveIds = new Set(this.scene.all().map((e) => e.id));
+    const num = g.ids.filter((id) => liveIds.has(id)).length;
+    const tag = [g.linked, g.visible, g.positionLocked, num].join("-");
     if (tag !== this.lastTool) {
       this.lastTool = tag;
       label(
         this.tools.link,
-        g.linked ? "Unlink contents (" + g.ids.length + ")" : "Link contents",
+        g.linked ? "Unlink contents (" + num + ")" : "Link contents",
         g.linked ? "link-2" : "unlink-2",
       );
       this.tools.link.setAttribute("aria-pressed", String(g.linked));
@@ -329,12 +370,12 @@ export class Session {
       );
       this.tools.lock.setAttribute("aria-pressed", String(!!g.positionLocked));
     }
-    this.bar.classList.toggle("stp-wide", h < 432);
+    this.bar.classList.toggle("stp-wide", h < 480);
     const bw = this.bar.offsetWidth,
       bh = this.bar.offsetHeight;
     let x = rect.x + rect.width + 21;
     if (x + bw > w - 8) x = rect.x - 21 - bw;
-    if (x < 8) x = w - bw - 12;
+    if (x < 8) x = Math.min(w - bw - 12, rect.x + rect.width - bw - 28);
     at(this.bar, clamp(x, w - bw), clamp(rect.y + rect.height / 2 - bh / 2, h - bh));
   }
   visibility() {
@@ -365,6 +406,7 @@ export class Session {
     this.refresh();
   }
   reset = () => {
+    this.hold?.cancel();
     this.disarm();
     this.drag = null;
     this.tap = null;
@@ -398,9 +440,108 @@ export class Session {
       },
       this.plugin.save,
       this.close,
+      undefined,
+      undefined,
+      (item) => {
+        const offsets = this.api.getViewportOffsets?.() || {};
+        // The floating editor controls can overlap the bottom corners even
+        // when the reported viewport has a smaller inset.
+        const bounds = fitBounds(
+          this.state,
+          { ...offsets, bottom: Math.max(offsets.bottom || 0, 62) },
+          this.layer.clientWidth,
+          this.layer.clientHeight,
+        );
+        if (!bounds) {
+          new Notice("Zoom out or expand the drawing pane first.");
+          return;
+        }
+        this.close();
+        this.addPaper(this.makeDraft(bounds, item), item.id, undefined, true);
+      },
     );
     this.refresh();
   }
+  borders(b: any) {
+    this.panel.hidden = false;
+    this.panelType = "borders";
+    const family = new Layout(this.scene.all()).family(b.id);
+    const apply = (boxes: any[], commit = false) => {
+      const merged = boxes.map((e) => {
+        const current = this.scene.get(e.id);
+        if (!current) return null;
+        const { strokeColor, strokeStyle, strokeWidth } = e;
+        const { showInternal, borderInk, edgeInk } = meta(e);
+        return patch(
+          { ...current, strokeColor, strokeStyle, strokeWidth },
+          { showInternal, borderInk, edgeInk },
+        );
+      });
+      if (merged.some((e) => !e)) return this.close();
+      this.preview = commit ? [] : merged;
+      if (commit) this.scene.commit(merged);
+      this.refresh();
+    };
+    borderPanel(
+      this.panel,
+      b,
+      family,
+      this.plugin.prefs,
+      (x) => apply(x),
+      (x) => apply(x, true),
+      this.plugin.save,
+      this.close,
+    );
+    this.refresh();
+  }
+  layers(b: any) {
+    if (!b) return this.reset();
+    this.select(b.id);
+    this.panel.hidden = false;
+    this.panelType = "layers";
+    const menu = div(this.panel, "sheet"),
+      title = div(menu, "heading");
+    div(title, "title").textContent = "Template layers";
+    button(title, "Close", "x", this.close);
+    const controls = div(menu, "order");
+    const all = this.scene.boxes();
+    const commands: [number, string, string][] = [
+      [Infinity, "Bring to front", "chevrons-up"],
+      [1, "Bring forward", "chevron-up"],
+      [-1, "Send backward", "chevron-down"],
+      [-Infinity, "Send to back", "chevrons-down"],
+    ];
+    for (const [step, name, icon] of commands) {
+      const control = button(controls, name, icon, () => {
+        const order = layerMove(this.scene.boxes(), b.id, step);
+        const current = this.scene.get(b.id);
+        if (!order || !current) return this.close();
+        this.scene.commit([current], "IMMEDIATELY", [], {
+          order,
+          targets: [b.id],
+          split: this.plugin.prefs.splitInk,
+        });
+        this.layers(this.scene.get(b.id));
+      });
+      control.disabled = !layerMove(all, b.id, step);
+      control.appendChild(control.ownerDocument.createTextNode(name));
+    }
+    const list = div(menu, "scroll");
+    div(list, "subheading").textContent = "Front to back";
+    for (const [index, e] of all.reverse().entries()) {
+      const g = meta(e),
+        pattern = catalog.find((t) => t.id === g.pattern);
+      const name =
+        index + 1 + " · " + pattern.name + " · " + Math.round(e.width) + " × " + Math.round(e.height);
+      const row = button(list, name, "layers", () => this.layers(this.scene.get(e.id)));
+      row.classList.add("stp-order-item");
+      row.setAttribute("aria-pressed", String(e.id === b.id));
+      row.appendChild(row.ownerDocument.createTextNode(name));
+    }
+    div(list, "hint").textContent = "The front template owns the ink. Reordering keeps handwriting in place.";
+    this.refresh();
+  }
+
   edit(b: any) {
     this.panel.hidden = false;
     this.panelType = "edit";
@@ -412,7 +553,14 @@ export class Session {
       const g = meta(current);
       const result = patch(
         { ...current, strokeWidth, strokeColor, strokeStyle },
-        { ...meta(next), ids: g.ids, owner: current.id, linked: g.linked, positionLocked: g.positionLocked },
+        {
+          ...meta(next),
+          edgeInk: undefined,
+          ids: g.ids,
+          owner: current.id,
+          linked: g.linked,
+          positionLocked: g.positionLocked,
+        },
       );
       this.preview = commit ? [] : [result];
       if (commit) {
@@ -423,7 +571,7 @@ export class Session {
     };
     settings(
       this.panel,
-      b,
+      { ...b, ...logical(b) },
       this.plugin.prefs,
       (n) => apply(n, false),
       (n) => apply(n, true),
@@ -477,16 +625,21 @@ export class Session {
       baseW: width / item.g.scale,
       baseH: height / item.g.scale,
     };
+    delete g.edgeInk;
     return { ...bounds, ...item.border, type: "rectangle", customData: { studyTemplate: g } };
   }
-  addPaper(preview: any, itemId: string, target?: string) {
+  addPaper(preview: any, itemId: string, target?: string, back = false) {
     const layout = new Layout(this.scene.all());
     const b = this.scene.make(preview);
+    // Keep existing nested children accessible when drawing an outer border.
+    const enclosed = this.scene.boxes().find((e) => surrounds(b, e));
+    const order = back ? { id: b.id, back: true } : enclosed ? { id: b.id, before: enclosed.id } : undefined;
     const next = layout.insert(b, target);
     this.scene.commit(
       layout.changes.filter((e) => e.id !== b.id),
       "IMMEDIATELY",
       [next],
+      { order, targets: [b.id], split: this.plugin.prefs.splitInk },
     );
     this.plugin.prefs.recent = [itemId, ...this.plugin.prefs.recent.filter((i) => i !== itemId)].slice(0, 6);
     this.plugin.save();
@@ -522,7 +675,7 @@ export class Session {
     this.refresh();
   }
   chooseAdjacent(b: any, side: string) {
-    const { strokeColor, strokeStyle, strokeWidth } = b;
+    const { strokeColor, strokeStyle, strokeWidth } = logical(b);
     const g = meta(b),
       slot = adjacent(b, side);
     const current = {
@@ -556,9 +709,10 @@ export class Session {
     );
   }
   duplicateBox(b: any, whole: boolean) {
-    const copies = new Layout(this.scene.all()).duplicate(b.id, whole);
+    let selected = "";
+    const copies = new Layout(this.scene.all()).duplicate(b.id, whole, (id) => (selected = id));
     this.scene.add(copies);
-    this.select(copies[0].id);
+    this.select(selected);
   }
   more(b: any) {
     this.panel.hidden = false;
@@ -568,6 +722,7 @@ export class Session {
       const el = button(menu, name, icon, fn);
       el.appendChild(el.ownerDocument.createTextNode(name));
     };
+    action("Layers", "layers", () => this.layers(b));
     action("Done", "check", () => this.select(""));
     action("Add adjacent box", "plus", () => this.directions(this.scene.get(b.id)));
     action("Link boxes", "combine", () => this.startLink(b));
@@ -614,15 +769,15 @@ export class Session {
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
   hit(p: Point) {
-    return this.boxes
-      .filter((b) => contains(b, p))
-      .sort((a, b) => a.width * a.height - b.width * b.height)[0];
+    return topAt(this.boxes, p);
   }
   selectAtPointer() {
     if (this.last && !this.readOnly) this.select(this.hit(this.last)?.id || "");
   }
   down = (e: PointerEvent) => {
+    if (e.pointerType === "pen" || this.touches.size) this.hold.cancel();
     if (this.readOnly || e.button !== 0) return;
+    this.flush();
     const target = e.target as HTMLElement;
     const grip = target.closest<HTMLElement>("[data-grip]")?.dataset.grip;
     if (!grip && this.layer.contains(target) && !target.classList.contains("stp-placing")) return;
@@ -688,11 +843,18 @@ export class Session {
       this.select("");
       return;
     }
-    if (b && e.pointerType === "touch") this.protectTouch();
+    if (e.pointerType === "touch") {
+      if (b) {
+        this.protectTouch();
+        this.hold.start(e, b.id);
+      } else this.select("");
+      return;
+    }
     this.tap = { pixel, id: e.pointerId, time: e.timeStamp, box: b?.id || "" };
     if (!b) this.select("");
   };
   move = (e: PointerEvent) => {
+    this.hold.move(e);
     if (this.drag && e.pointerId === this.drag.id) {
       e.stopImmediatePropagation();
       e.preventDefault();
@@ -705,7 +867,7 @@ export class Session {
       this.armed ||
       this.panelType ||
       e.buttons ||
-      e.pointerType === "touch" ||
+      e.pointerType !== "mouse" ||
       this.readOnly ||
       !this.boxes.length
     )
@@ -766,6 +928,7 @@ export class Session {
     this.refresh();
   }
   up = (e: PointerEvent) => {
+    this.hold.up(e);
     this.touches.delete(e.pointerId);
     if (this.drag?.id === e.pointerId) {
       e.stopImmediatePropagation();
@@ -789,7 +952,19 @@ export class Session {
         const layout: Layout = d.layout;
         if (d.handle === "move") layout.finishMove(d.box.id, this.tolerance, d.snap, d.released);
         else layout.reparent(d.box.id);
-        if (layout.changes.every((e) => live.get(e.id) === e.versionNonce)) this.scene.commit(layout.changes);
+        if (layout.changes.every((e) => live.get(e.id) === e.versionNonce))
+          this.scene.commit(
+            layout.changes,
+            "IMMEDIATELY",
+            [],
+            d.handle.length === 1
+              ? {
+                  targets: [d.box.id],
+                  edge: { before: d.box, side: d.handle },
+                  split: this.plugin.prefs.splitInk,
+                }
+              : {},
+          );
         else new Notice("The drawing changed during the gesture. Please try again.");
       }
       this.refresh();
@@ -808,6 +983,7 @@ export class Session {
     if (this.fresh.size) this.scheduleCapture();
   };
   cancelPointer = (e: PointerEvent) => {
+    this.hold.cancel();
     this.touches.delete(e.pointerId);
     this.restoreTouch();
     if (this.tap?.id === e.pointerId) this.tap = null;

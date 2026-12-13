@@ -1,4 +1,6 @@
 import { eligible, duplicate } from "./geometry";
+import { reconcile } from "./borders";
+import { distribute, reorder, EditOptions } from "./layers";
 import { catalog } from "./patterns";
 
 export const meta = (e: any) => e?.customData?.studyTemplate;
@@ -48,10 +50,8 @@ export function captureNew(all: any[], boxes: any[], fresh: Set<string>) {
   );
   const claimed = new Set<string>();
   for (const b of boxes) if (meta(b).linked) for (const id of meta(b).ids) claimed.add(id);
-  // Smallest enclosing paper wins. Process whole connected components together.
-  for (const box of boxes
-    .filter((b) => meta(b).linked)
-    .sort((a, b) => a.width * a.height - b.width * b.height)) {
+  // Traverse the native drawing stack from front to back.
+  for (const box of boxes.filter((b) => meta(b).linked).reverse()) {
     const g = meta(box);
     const candidates = complex ? all : newItems;
     const unavailable = new Set(claimed);
@@ -91,6 +91,7 @@ export class Scene {
     public api: any,
     public ea: any,
   ) {}
+  beforeUpdate?: (newIds: string[]) => void;
   all() {
     return this.api.getSceneElements();
   }
@@ -120,12 +121,11 @@ export class Scene {
     return patch(rectangle, { owner: id });
   }
   add(newItems: any[]) {
-    const all = this.api.getSceneElementsIncludingDeleted();
-    this.update([...all, ...newItems], "IMMEDIATELY");
+    this.commit([], "IMMEDIATELY", newItems);
   }
-  commit(changes: any[], capture = "IMMEDIATELY", additions: any[] = []) {
+  commit(changes: any[], capture = "IMMEDIATELY", additions: any[] = [], options: EditOptions = {}) {
     const edits = new Map(changes.map((e) => [e.id, e]));
-    if (!edits.size && !additions.length) return;
+    if (!edits.size && !additions.length && !options.fresh?.size) return;
     const elements = this.api.getSceneElementsIncludingDeleted().map((e: any) => {
       if (e.isDeleted || !edits.has(e.id)) return e;
       return {
@@ -135,7 +135,31 @@ export class Scene {
         updated: Date.now(),
       };
     });
-    this.update([...elements, ...additions], capture);
+    const used = new Set<string>(elements.map((e) => e.id));
+    const reserved = new Set<string>([...used, ...additions.map((e) => e.id)]);
+    const makeId = () => {
+      let id: string;
+      do {
+        id = Array.from(
+          crypto.getRandomValues(new Uint8Array(8)),
+          (x) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[x % 62],
+        ).join("");
+      } while (reserved.has(id));
+      reserved.add(id);
+      return id;
+    };
+    let next = reorder([...elements, ...additions], options.order);
+    if (options.targets?.length || options.fresh?.size) {
+      const result = distribute(next, next.filter(isBox).map(own), options, makeId);
+      if (!result.modified && !result.split && !edits.size && !additions.length) return;
+      next = result.elements;
+      // A native stroke has already entered history by pointer-up. Make its
+      // split reversible as one independent operation, never leave orphan pieces.
+      if (result.split) capture = "IMMEDIATELY";
+    }
+    if (!options.fresh) next = reconcile(next, this.ea);
+    this.beforeUpdate?.(next.filter((e) => !used.has(e.id)).map((e) => e.id));
+    this.update(next, capture);
   }
   private update(elements: any[], captureUpdate: string) {
     if (this.api !== this.view.excalidrawAPI || this.api.getAppState().viewModeEnabled) return;

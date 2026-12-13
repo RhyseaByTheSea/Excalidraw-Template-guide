@@ -1,0 +1,47 @@
+.stp-hold {
+  position: absolute;
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  z-index: 5;
+  overflow: visible;
+  pointer-events: none;
+  transform: translate(-50%, -50%) rotate(-90deg);
+  animation: stp-hold-appear 80ms ease 120ms both;
+}
+.stp-hold circle {
+  fill: none;
+  stroke-width: 3;
+}
+.stp-hold .stp-hold-track {
+  stroke: var(--background-primary, #fff);
+  stroke-width: 5;
+  opacity: 0.72;
+}
+.stp-hold .stp-hold-fill {
+  stroke: var(--interactive-accent, #4269dd);
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  animation: stp-hold-progress linear both;
+}
+@keyframes stp-hold-appear {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes stp-hold-progress {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stp-hold .stp-hold-fill {
+    animation-name: none;
+  }
+}

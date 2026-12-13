@@ -1,7 +1,7 @@
 {
   "id": "study-templates",
   "name": "Study Templates",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.8.0",
   "description": "Adjustable handwriting and diagram guides for Obsidian Excalidraw.",
   "author": "Study Templates",

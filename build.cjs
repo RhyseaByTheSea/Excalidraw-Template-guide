@@ -52,6 +52,6 @@ fs.mkdirSync("study-templates", { recursive: true });
 fs.writeFileSync("study-templates/main.js", bundle);
 fs.writeFileSync(
   "study-templates/styles.css",
-  ["base.css", "panels.css"].map((f) => fs.readFileSync(f, "utf8")).join("\n"),
+  ["base.css", "panels.css", "borders.css", "hold.css"].map((f) => fs.readFileSync(f, "utf8")).join("\n"),
 );
 fs.copyFileSync("manifest.json", "study-templates/manifest.json");

@@ -1,3 +1,4 @@
+import { inherit } from "./borders";
 import { eligible, duplicateRecords, transform, transformed, world } from "./geometry";
 import { isBox, own, patch, meta } from "./scene";
 import {
@@ -78,7 +79,7 @@ export class Layout {
     for (const b of boxes) if (meta(b).linked) for (const id of meta(b).ids) ink.add(id);
     return [...boxes, ...this.all.filter((e) => !e.isDeleted && !isBox(e) && ink.has(e.id))];
   }
-  duplicate(id: string, whole = true) {
+  duplicate(id: string, whole = true, onCopy?: (selectedId: string) => void) {
     const used = ids(this.all);
     const makeId = () => {
       let key = "";
@@ -91,7 +92,15 @@ export class Layout {
       used.add(key);
       return key;
     };
-    return duplicateRecords(this.records(whole ? this.family(id) : [this.get(id)]), makeId);
+    // Graph traversal starts at the selected paper, which may be any layer.
+    // Preserve scene order so the copy has the same foreground paper and ink.
+    const stack = new Map(this.all.map((e, i) => [e.id, i]));
+    const originals = this.records(whole ? this.family(id) : [this.get(id)]);
+    originals.sort((a, b) => (stack.get(a.id) ?? -1) - (stack.get(b.id) ?? -1));
+    const copies = duplicateRecords(originals, makeId);
+    const selected = copies[originals.findIndex((e) => e.id === id)];
+    if (selected) onCopy?.(selected.id);
+    return copies;
   }
   parentOf(group: any[]) {
     const excluded = ids(this.subtree(group));
@@ -106,7 +115,7 @@ export class Layout {
       parent = this.parentOf(group);
     for (const b of group) if ((meta(b).parent || null) !== parent) this.set(b.id, { parent });
   }
-  connect(a: string, b: string) {
+  connect(a: string, b: string, stationary = a) {
     if (a === b || !this.get(a) || !this.get(b)) return false;
     const left = this.family(a),
       right = this.family(b);
@@ -116,6 +125,7 @@ export class Layout {
       (this.subtree(left).some((e) => e.id === b) || this.subtree(right).some((e) => e.id === a))
     )
       return false;
+    inherit(this, a, b, stationary);
     for (const [id, other] of [
       [a, b],
       [b, a],
@@ -197,7 +207,7 @@ export class Layout {
   }
   insert(b: any, target?: string) {
     this.put(b);
-    if (!target || !this.connect(b.id, target)) this.reparent(b.id);
+    if (!target || !this.connect(b.id, target, target)) this.reparent(b.id);
     this.capture(b.id);
     return this.get(b.id);
   }
@@ -236,7 +246,7 @@ export class Layout {
         ])
           if (this.get(x)) this.set(x, { apart: (meta(this.get(x)).apart || []).filter((n) => n !== y) });
       }
-    if (!snap || !this.connect(snap.moving, snap.target)) this.reparent(id);
+    if (!snap || !this.connect(snap.moving, snap.target, snap.target)) this.reparent(id);
   }
   // Return the blocking template, if any. No partial edits are allowed.
   transform(id: string, handle: string, start: Point, end: Point) {

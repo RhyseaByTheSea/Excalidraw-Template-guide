@@ -90,6 +90,20 @@ module.exports = async (p, run) => {
           getAPI: () => ({
             clear() {},
             destroy() {},
+            addLine([[x, y], [u, v]]) {
+              this.e = ExcalidrawLib.convertToExcalidrawElements([
+                {
+                  type: "line",
+                  x,
+                  y,
+                  points: [
+                    [0, 0],
+                    [u - x, v - y],
+                  ],
+                },
+              ])[0];
+              return this.e.id;
+            },
             addRect(x, y, width, height) {
               this.e = ExcalidrawLib.convertToExcalidrawElements([
                 { type: "rectangle", x, y, width, height },
@@ -132,12 +146,19 @@ module.exports = async (p, run) => {
     await drag(r.x + r.width / 2, r.y + r.height / 2, dx, dy);
   };
   await wait();
-  await run({ tap, drag, grip, scene, wait });
+  const c = await p.context().newCDPSession(p);
+  const hold = async (x, y) => {
+    await c.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await p.waitForTimeout(570);
+    await c.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await wait();
+  };
+  await run({ tap, drag, grip, scene, wait, hold });
   assert.deepEqual(errors, []);
 };
 if (require.main === module)
   require("./harness.cjs")(async (p) =>
-    module.exports(p, async ({ tap, drag, grip, scene, wait }) => {
+    module.exports(p, async ({ tap, drag, grip, scene, wait, hold }) => {
       try {
         await p.evaluate(() => api.setActiveTool({ type: "freedraw" }));
         await tap("Study templates");
@@ -152,7 +173,7 @@ if (require.main === module)
           api.updateScene({ appState: { penMode: true, penDetected: true }, captureUpdate: "NEVER" }),
         );
         await wait();
-        await p.touchscreen.tap(360, 355);
+        await hold(360, 355);
         await wait();
         console.log(
           "tap",
@@ -170,8 +191,8 @@ if (require.main === module)
           "linked",
           (await scene()).map((e) => [e.id, e.type, e.customData?.studyTemplate.ids, e.locked, e.x, e.y]),
         );
-        assert.equal((await scene())[0].customData.studyTemplate.ids.length, 2);
-        await p.touchscreen.tap(350, 440);
+        assert.equal((await scene())[0].customData.studyTemplate.ids.length, 3);
+        await hold(350, 440);
         await wait();
         await grip("se", 100, 85);
         console.log(
@@ -206,7 +227,7 @@ if (require.main === module)
         await wait();
         assert.equal((await scene())[0].customData.studyTemplate.sx, 42 / 1.25);
         await tap("Duplicate template");
-        assert.equal((await scene()).length, 7);
+        assert.equal((await scene()).length, 9);
         await tap("Lock position");
         await p.evaluate(() => api.history.undo());
         await wait();
@@ -231,7 +252,7 @@ if (require.main === module)
           if (a.length !== b.length || !a.every((x, i) => x === b[i]))
             throw Error("Guides affected PNG export");
           const restored = ExcalidrawLib.restoreElements(JSON.parse(JSON.stringify(options.elements)), null);
-          if (restored[0].customData.studyTemplate.ids.length !== 2)
+          if (restored[0].customData.studyTemplate.ids.length !== 3)
             throw Error("Missing links after restore");
           return [
             svg.outerHTML.length,
