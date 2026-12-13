@@ -1,5 +1,8 @@
-import { contains, transform, local } from "./geometry";
-import { Scene, meta, patch, isBox, own, captureNew, copyPaper, toggleLink } from "./scene";
+import { Layout } from "./layout";
+import { catalog } from "./patterns";
+import { adjacent, blocked, center } from "./spatial";
+import { contains, local } from "./geometry";
+import { Scene, meta, patch, isBox, own, captureNew } from "./scene";
 import { paint, coords, bounds, unproject } from "./render";
 import { picker, settings } from "./panels";
 declare const require: any;
@@ -123,8 +126,10 @@ export class Session {
     tool("move", "Drag to move", "move", () => {});
     this.tools.move.dataset.grip = "move";
     tool("link", "Link contents", "link-2", (b) => {
-      const next = toggleLink(b, this.scene.all(), this.boxes);
-      this.scene.commit([next]);
+      const layout = new Layout(this.scene.all());
+      layout.toggleContents(b.id);
+      const next = layout.get(b.id);
+      this.scene.commit(layout.changes);
       new Notice(
         meta(next).linked
           ? "Linked " + meta(next).ids.length + " items. New enclosed strokes will join automatically."
@@ -132,16 +137,18 @@ export class Session {
         2000,
       );
     });
+    tool("family", "Link boxes", "combine", (b) => this.startLink(b));
+    tool("parent", "Select parent", "corner-left-up", (b) => this.select(meta(b).parent));
     tool("settings", "Guide settings", "sliders-horizontal", (b) => this.edit(b));
     tool("eye", "Hide guides", "eye", (b) => this.scene.commit([patch(b, { visible: !meta(b).visible })]));
     tool("copy", "Duplicate template", "copy", (b) => {
-      const copies = copyPaper(b, this.scene.all());
-      this.scene.add(copies);
-      this.select(copies[0].id);
+      this.duplicateBox(b, false);
     });
     tool("lock", "Lock position", "lock-open", (b) => {
       const positionLocked = !meta(b).positionLocked;
-      this.scene.commit([{ ...patch(b, { positionLocked }), locked: positionLocked || meta(b).linked }]);
+      const l = new Layout(this.scene.all());
+      l.set(b.id, { positionLocked });
+      this.scene.commit(l.changes);
     });
     tool("more", "More actions", "ellipsis", (b) => this.more(b));
     this.dock = div(this.layer, "dock");
@@ -273,18 +280,23 @@ export class Session {
   render() {
     const s = this.state;
     const read = this.readOnly;
-    this.dock.hidden = read || !!this.armed;
+    this.dock.hidden = read || !!this.armed || !!this.linkFrom;
     const id = read ? "" : this.selected || this.hover;
     const b = id && (this.preview.find((e) => e.id === id) || this.boxes.find((e) => e.id === id));
     const w = this.layer.clientWidth,
       h = this.layer.clientHeight;
-    this.bar.hidden = !b || !!this.panelType || !!this.drag || !!this.armed;
+    this.bar.hidden = !!this.linkFrom || !b || !!this.panelType || !!this.drag || !!this.armed;
     this.handles.hidden =
-      !b || !this.selected || !!meta(b)?.positionLocked || !!this.panelType || !!this.armed;
-    paint(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden);
+      !!this.linkFrom ||
+      !b ||
+      !this.selected ||
+      !!meta(b)?.positionLocked ||
+      !!this.panelType ||
+      !!this.armed;
+    paint(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line);
     if (this.panelType) {
       this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
-      const right = !b || projectCenter(b, s) < w / 2;
+      const right = !b || projectCenter(this.panelType === "adjacent" ? this.preview[0] : b, s) < w / 2;
       at(this.panel, right ? Math.max(8, w - this.panel.offsetWidth - 12) : 12, 12);
     }
     if (!b) return;
@@ -298,6 +310,8 @@ export class Session {
       }
     if (this.bar.hidden) return;
     this.tools.move.hidden = !!g.positionLocked;
+    this.tools.parent.hidden = !g.parent || !this.boxes.some((e) => e.id === g.parent);
+    this.tools.family.setAttribute("aria-pressed", String(!!g.peers?.length));
     const tag = [g.linked, g.visible, g.positionLocked, g.ids.length].join("-");
     if (tag !== this.lastTool) {
       this.lastTool = tag;
@@ -315,7 +329,7 @@ export class Session {
       );
       this.tools.lock.setAttribute("aria-pressed", String(!!g.positionLocked));
     }
-    this.bar.classList.toggle("stp-wide", h < 350);
+    this.bar.classList.toggle("stp-wide", h < 432);
     const bw = this.bar.offsetWidth,
       bh = this.bar.offsetHeight;
     let x = rect.x + rect.width + 21;
@@ -339,6 +353,11 @@ export class Session {
     this.refresh();
   };
   select(id: string) {
+    if (this.linkFrom) {
+      this.linkFrom = "";
+      this.hint.hidden = true;
+      this.hint.replaceChildren();
+    }
     this.close();
     this.hover = "";
     this.selected = id;
@@ -410,8 +429,136 @@ export class Session {
       (n) => apply(n, true),
       this.plugin.save,
       this.close,
+      () => this.directions(this.scene.get(b.id)),
     );
     this.refresh();
+  }
+  get tolerance() {
+    return this.plugin.prefs.sensitivity / this.state.zoom.value;
+  }
+  linkFrom = "";
+  startLink(b: any) {
+    this.close();
+    this.linkFrom = b.id;
+    this.hint.hidden = false;
+    this.hint.textContent = "Tap another template to link";
+    button(this.hint, "Cancel linking", "x", this.reset);
+    this.refresh();
+  }
+  linkTo(target: string) {
+    const source = this.linkFrom;
+    const layout = new Layout(this.scene.all());
+    if (!target || !layout.connect(source, target)) {
+      new Notice("Choose another paper. Direct links and parent–child links cannot be repeated.", 2500);
+      return;
+    }
+    this.scene.commit(layout.changes);
+    this.select(source);
+  }
+  warnLock(b: any) {
+    this.select(b.id);
+    new Notice(
+      "Position locked on " +
+        catalog.find((c) => c.id === meta(b).pattern)?.name +
+        ". Select the padlock to unlock it.",
+    );
+  }
+  makeDraft(bounds: any, item: any) {
+    const { width, height } = bounds;
+    const g = {
+      ...item.g,
+      linked: this.plugin.prefs.linkOnCreate,
+      ids: [],
+      parent: null,
+      peers: [],
+      apart: [],
+      owner: null,
+      positionLocked: false,
+      baseW: width / item.g.scale,
+      baseH: height / item.g.scale,
+    };
+    return { ...bounds, ...item.border, type: "rectangle", customData: { studyTemplate: g } };
+  }
+  addPaper(preview: any, itemId: string, target?: string) {
+    const layout = new Layout(this.scene.all());
+    const b = this.scene.make(preview);
+    const next = layout.insert(b, target);
+    this.scene.commit(
+      layout.changes.filter((e) => e.id !== b.id),
+      "IMMEDIATELY",
+      [next],
+    );
+    this.plugin.prefs.recent = [itemId, ...this.plugin.prefs.recent.filter((i) => i !== itemId)].slice(0, 6);
+    this.plugin.save();
+    return b.id;
+  }
+  directions(b: any) {
+    this.close();
+    this.panel.hidden = false;
+    this.panelType = "directions";
+    const panel = div(this.panel, "sheet");
+    const heading = div(panel, "heading");
+    div(heading, "title").textContent = "Add adjacent box";
+    button(heading, "Close", "x", this.close);
+    const grid = div(panel, "compass");
+    const center = div(grid, "middle");
+    center.textContent = "Current";
+    center.style.gridArea = "2 / 2";
+    for (const [side, name, area] of [
+      ["n", "Up", "1 / 2"],
+      ["w", "Left", "2 / 1"],
+      ["e", "Right", "2 / 3"],
+      ["s", "Down", "3 / 2"],
+    ]) {
+      const slot = adjacent(b, side);
+      const full = blocked(b, slot, this.boxes);
+      const el = button(grid, full ? name + " blocked" : name, "arrow-" + name.toLowerCase(), () =>
+        this.chooseAdjacent(b, side),
+      );
+      el.disabled = full;
+      el.style.gridArea = area;
+      el.appendChild(el.ownerDocument.createTextNode(full ? "Blocked" : name));
+    }
+    this.refresh();
+  }
+  chooseAdjacent(b: any, side: string) {
+    const { strokeColor, strokeStyle, strokeWidth } = b;
+    const g = meta(b),
+      slot = adjacent(b, side);
+    const current = {
+      name: "Match " + catalog.find((t) => t.id === g.pattern)?.name,
+      id: g.pattern,
+      g,
+      border: { strokeColor, strokeWidth, strokeStyle },
+    };
+    const show = (item: any) => {
+      this.preview = [this.makeDraft(slot, item)];
+      this.refresh();
+    };
+    this.panelType = "adjacent";
+    show(current);
+    picker(
+      this.panel,
+      this.plugin.prefs,
+      (item) => {
+        const source = this.scene.get(b.id);
+        if (!source || source.versionNonce !== b.versionNonce || blocked(source, slot, this.scene.boxes())) {
+          new Notice("Placement changed or blocked. Choose the edge again.");
+          this.close();
+          return;
+        }
+        this.select(this.addPaper(this.makeDraft(slot, item), item.id, b.id));
+      },
+      this.plugin.save,
+      this.close,
+      current,
+      show,
+    );
+  }
+  duplicateBox(b: any, whole: boolean) {
+    const copies = new Layout(this.scene.all()).duplicate(b.id, whole);
+    this.scene.add(copies);
+    this.select(copies[0].id);
   }
   more(b: any) {
     this.panel.hidden = false;
@@ -422,23 +569,42 @@ export class Session {
       el.appendChild(el.ownerDocument.createTextNode(name));
     };
     action("Done", "check", () => this.select(""));
-    action("Reset rotation", "rotate-ccw", () => {
-      this.close();
-      const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-      this.scene.commit(
-        transform(
-          b,
+    action("Add adjacent box", "plus", () => this.directions(this.scene.get(b.id)));
+    action("Link boxes", "combine", () => this.startLink(b));
+    if (new Layout(this.boxes).family(b.id).length > 1) {
+      for (const whole of [false, true])
+        action(whole ? "Unlink entire family" : "Unlink box", "ungroup", () => {
+          const layout = new Layout(this.scene.all());
+          layout.unlink(b.id, whole, this.tolerance);
+          this.scene.commit(layout.changes);
+          this.select(b.id);
+        });
+      action("Duplicate family", "copy-plus", () => this.duplicateBox(b, true));
+    }
+    if (meta(b).parent) action("Select parent", "corner-left-up", () => this.select(meta(b).parent));
+    if (!meta(b).positionLocked)
+      action("Reset rotation", "rotate-ccw", () => {
+        this.close();
+        const current = this.scene.get(b.id);
+        if (!current) return;
+        const c = center(current);
+        const layout = new Layout(this.scene.all());
+        const locked = layout.transform(
+          b.id,
           "rotate",
-          { x: c.x + Math.cos(b.angle), y: c.y + Math.sin(b.angle) },
+          { x: c.x + Math.cos(current.angle), y: c.y + Math.sin(current.angle) },
           { x: c.x + 1, y: c.y },
-          this.scene.all(),
-        ),
-      );
-    });
-    if (meta(b).positionLocked) menu.lastElementChild.remove();
+        );
+        if (locked) return this.warnLock(locked);
+        layout.reparent(b.id);
+        this.scene.commit(layout.changes);
+      });
     action("Remove box, keep contents", "trash-2", () => {
+      const layout = new Layout(this.scene.all());
+      if (!layout.get(b.id)) return this.reset();
+      layout.remove(b.id);
       this.reset();
-      this.scene.commit([{ ...b, isDeleted: true }]);
+      this.scene.commit(layout.changes);
     });
     this.refresh();
   }
@@ -482,6 +648,15 @@ export class Session {
     const pixel = this.pixel(e),
       start = unproject(pixel, this.state);
     const b = this.hit(start);
+    if (this.linkFrom) {
+      if (e.pointerType === "touch") this.protectTouch();
+      else {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      this.tap = { pixel, id: e.pointerId, time: e.timeStamp, box: b?.id || "", link: true };
+      return;
+    }
     const handleBox = grip && this.scene.get(this.selected || this.hover);
     const selection = this.state.activeTool.type === "selection";
     const rel = b && local(b, start);
@@ -499,7 +674,8 @@ export class Session {
         start,
         box,
         handle: grip || "move",
-        all: this.scene.all(),
+        // Pointer previews need only the papers and their linked drawings.
+        records: this.dragRecords(box),
         pixel,
       };
       try {
@@ -556,32 +732,37 @@ export class Session {
       }, 380);
     }
   };
+  dragRecords(box: any) {
+    const all = this.scene.all(),
+      layout = new Layout(all);
+    if (!box) return layout.list;
+    const ink = layout.records(layout.family(box.id)).filter((e) => !isBox(e));
+    return [...layout.list, ...ink];
+  }
   dragTo(pixel: Point) {
-    const d = this.drag;
-    const p = unproject(pixel, this.state);
+    const d = this.drag,
+      p = unproject(pixel, this.state);
+    const layout = (d.layout = new Layout(d.records));
+    d.snap = null;
     if (this.armed) {
       const width = Math.abs(d.start.x - p.x),
         height = Math.abs(d.start.y - p.y);
-      const g = {
-        ...this.armed.g,
-        linked: false,
-        ids: [],
-        positionLocked: false,
-        baseW: width / this.armed.g.scale,
-        baseH: height / this.armed.g.scale,
-      };
-      this.preview = [
-        {
-          x: Math.min(d.start.x, p.x),
-          y: Math.min(d.start.y, p.y),
-          width,
-          height,
-          angle: 0,
-          ...this.armed.border,
-          customData: { studyTemplate: g },
-        },
-      ];
-    } else if (d.box) this.preview = transform(d.box, d.handle, d.start, p, d.all);
+      const draft = this.makeDraft(
+        { x: Math.min(d.start.x, p.x), y: Math.min(d.start.y, p.y), width, height, angle: 0 },
+        this.armed,
+      );
+      layout.put(draft);
+      if (width >= 16 && height >= 16 && this.plugin.prefs.snap)
+        d.snap = layout.snap(draft.id, this.tolerance);
+    } else if (d.box) {
+      d.locked = layout.transform(d.box.id, d.handle, d.start, p);
+      if (!d.locked && d.handle === "move" && this.plugin.prefs.snap) {
+        d.released ??= new Set<string>();
+        layout.checkSeparation(d.box.id, this.tolerance, d.released);
+        d.snap = layout.snap(d.box.id, this.tolerance, d.released);
+      }
+    }
+    this.preview = layout.changes;
     this.refresh();
   }
   up = (e: PointerEvent) => {
@@ -595,28 +776,33 @@ export class Session {
       const result = this.preview;
       this.preview = [];
       this.drag = null;
+      const live = new Map(this.scene.all().map((e) => [e.id, e.versionNonce]));
+      if (d.locked) return this.warnLock(d.locked);
       if (this.armed) {
-        if (result[0].width >= 16 && result[0].height >= 16) {
-          const id = this.armed.id;
-          this.scene.create(result[0]);
-          this.plugin.prefs.recent = [id, ...this.plugin.prefs.recent.filter((i) => i !== id)].slice(0, 6);
-          this.plugin.save();
+        if (result[0]?.width >= 16 && result[0].height >= 16) {
+          if (!d.snap || live.get(d.snap.target) === d.layout.get(d.snap.target)?.versionNonce)
+            this.addPaper(result[0], this.armed.id, d.snap?.target);
+          else new Notice("The snap target changed. Please place the box again.");
           this.disarm();
         }
       } else if (distance(p, d.pixel) > 1) {
-        const live = new Map(this.scene.all().map((e) => [e.id, e.versionNonce]));
-        if (result.every((e) => live.get(e.id) === e.versionNonce)) this.scene.commit(result);
+        const layout: Layout = d.layout;
+        if (d.handle === "move") layout.finishMove(d.box.id, this.tolerance, d.snap, d.released);
+        else layout.reparent(d.box.id);
+        if (layout.changes.every((e) => live.get(e.id) === e.versionNonce)) this.scene.commit(layout.changes);
         else new Notice("The drawing changed during the gesture. Please try again.");
       }
       this.refresh();
       return;
     }
+
     if (this.temporaryPen) this.win.requestAnimationFrame(() => this.restoreTouch());
     if (this.tap?.id === e.pointerId) {
       const t = this.tap;
       this.tap = null;
       if (e.timeStamp - t.time < 500 && distance(t.pixel, this.pixel(e)) <= 7 && !this.touches.size) {
-        this.select(t.box);
+        if (t.link && this.linkFrom) this.linkTo(t.box);
+        else this.select(t.box);
       }
     }
     if (this.fresh.size) this.scheduleCapture();

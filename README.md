@@ -1,39 +1,55 @@
-# Study Templates for Obsidian Excalidraw
+# Study Templates 0.2.0 for Obsidian Excalidraw
 
-Draw a response box, write in it and extend it when you run out of room. Link a diagram to its grid to scale the whole thing together. The ink and border export normally. The guides appear only in the editor.
+Turn one response box into a worksheet. Add a diagram beside it, join other boxes by snapping their edges together, or draw a border around the whole question. Resize a corner to scale the worksheet and drag a side to make room for another line.
 
-**[Download Study Templates 0.1.0](https://github.com/RhyseaByTheSea/Excalidraw-Template-guide/raw/refs/heads/main/study-templates.zip)** · [Installable files](study-templates) · [Source](src)
+**[Download Study Templates 0.2.0](https://github.com/RhyseaByTheSea/Excalidraw-Template-guide/raw/refs/heads/main/study-templates.zip)** · [Installable files](study-templates) · [Source](src)
 
-This is a preview build for Obsidian with the Excalidraw community plugin. It targets the editor bundled in Excalidraw 2.30.0. Hardware testing on an iPad is still needed. Try a new drawing first.
+This preview targets the editor bundled with the Excalidraw 2.30.0 community plugin. Start with a spare drawing. Physical iPad and Apple Pencil testing is still needed.
 
-## Install
+## Install or upgrade
 
-1. Install and enable **Excalidraw** in Obsidian. Use Obsidian 1.8 or later. Close Obsidian before copying plugin files.
-2. Unzip the download. Copy the **study-templates** folder into your vault's **.obsidian/plugins** folder. If you use a custom configuration folder, substitute it for **.obsidian**.
-3. Check that `.obsidian/plugins/study-templates/main.js`, `manifest.json` and `styles.css` sit together directly inside that plugin folder. Avoid a second nested study-templates folder.
-4. Reopen Obsidian and enable **Study Templates** in **Settings → Community plugins**. Open an Excalidraw drawing in edit mode.
+1. Install and enable **Excalidraw** in Obsidian 1.8 or later. Close Obsidian before copying plugin files.
+2. Unzip the download. Copy its **study-templates** folder into your vault’s **.obsidian/plugins** folder. Substitute your configuration folder if you use a custom one.
+3. Check that `main.js`, `manifest.json` and `styles.css` are directly inside `.obsidian/plugins/study-templates/`. When upgrading, replace these three files only. Keep your existing `data.json` for presets, favourites and preferences.
+4. Reopen Obsidian, enable **Study Templates** in **Settings → Community plugins** and open a drawing in edit mode. Check the version reads **0.2.0**.
 
-**For iPad** the easiest path is to install from a computer on the same synced vault. Ensure your sync method transfers the configuration folder and community plugins to the iPad, then enable both plugins there. If iPad Files hides the configuration folder, use a computer or a file manager that can access hidden folders. Syncing notes alone may omit plugins. The drawing stores the template definitions, so enable the companion on each device where you want guides.
+**On iPad** you can install from a computer using the same synced vault. Make sure your sync method includes the configuration folder and community plugins, then enable both plugins on the iPad. If Files hides the configuration folder, use a computer or a file manager with hidden-folder access. Syncing only notes can omit the plugin.
 
-## Your first worksheet
+Older boxes keep their content-link settings. Opening a v0.1 drawing does not convert its boxes or automatically join touching neighbours. Enable the new plugin on every device that edits your worksheets.
 
-1. Choose your usual pen. Tap the coloured template button near the lower right, choose **Writing → Ruled paper**, and drag diagonally with your Pencil. Lift it and keep writing. The previous tool stays active.
-2. Add **Diagrams → Isometric dots** beside it. Tap anywhere inside with a finger to reveal the handles. A mouse or supported hovering pen also reveals the action strip. Tap outside to finish.
-3. Open **Guide settings** with the sliders icon. Adjust spacing, thickness, colour, opacity, margins and border. Clear **Equal spacing** for separate horizontal and vertical values where available. Tap **Save as preset** to reuse the settings.
-4. Use the chain icon to link the diagram. Drag the four-arrow control to move it, a round corner to scale it or the upper rotation control to turn it. Drag a square side handle to add space without stretching the ink.
+## Make a worksheet
 
-| Control | Result |
+1. Tap the coloured button near the lower right. Choose **Writing → Ruled paper**, then drag diagonally with your Pencil. Your previous tool stays active.
+2. Tap inside the paper with a finger. Choose **Guide settings → Add adjacent box → Right → Diagrams → Isometric dots**. The new paper matches the first box's size and rotation and joins its family. A blocked direction means another paper occupies the slot.
+3. The new box is selected. Repeat with **Down** and **Left** to complete the second row. Choose **Match** at the top of the picker to reuse the current guide and border settings. Adjacent boxes never copy the source handwriting.
+4. Drag the four-arrow handle on any member to move the family. Drag its circular corner to scale everything about the opposite corner. The upper handle rotates the family around the selected box’s centre.
+5. Drag a square side handle to extend a box. Touching neighbours along that direction slide with their handwriting. The selected box’s ink and guide spacing stay put. Shorten the box to pull its neighbours back. Distant links stay still and resizing stops at a stationary family member.
+
+A finger tap selects the smallest box under it. Supported hover devices reveal the control strip. Tap outside to finish. Escape cancels a pending operation.
+
+## Three independent controls
+
+| Control | What it does |
 | --- | --- |
-| Chain | Captures fully enclosed items and future completed strokes. Tap again to unlink in place. |
-| Padlock | Protects the paper's position, size and rotation. You can still write. |
-| Eye beside a box | Shows or hides that box's guides. |
-| Eye beside the template button | Temporarily hides all guides across open drawings. Tap again to restore them. |
-| Duplicate | Copies a box and its linked contents with independent IDs. |
-| More | Finish editing, reset rotation or remove the paper while retaining the ink. |
+| **Link contents** (chain) | New boxes capture eligible enclosed handwriting and future completed strokes by default. Unlink to release ink and enclosed templates in place. |
+| **Link boxes** | Tap a second box anywhere on the canvas. Their families join without moving either box. The highlighted outlines show which papers belong together. |
+| **Lock position** (padlock) | Prevents the box from moving, rotating or resizing. Writing stays available. If an operation would move a locked member, the plugin selects that member and cancels the operation. |
 
-The command palette also offers **Choose a study template**, **Show or hide all guides** and **Select template at pointer**. Escape cancels placement. Stars mark favourites. The **Saved** tab lists favourites, recent choices and named presets.
+Use **More actions → Unlink box** to detach one paper. Detaching the middle of a three-box chain separates the outer boxes unless another connection still joins them. **Unlink entire family** removes all connections in that family. Both preserve each box’s own linked contents.
 
-## Templates
+**Duplicate template** copies the selected paper and its enclosed content. **More actions → Duplicate family** copies all connected members and their contents with fresh links. **Remove box, keep contents** releases its contents and removes the border. Use these plugin controls for linked arrangements. Native copy and paste of a paper creates an independent template without the original links.
+
+## Snapping and nesting
+
+When drawing or moving, bring compatible parallel edges within **14 screen pixels**. A highlighted shared edge previews the join. Release to snap and connect, or pull away to cancel. Nearby corners and centres align automatically. After unlinking, separate the edges beyond the snap distance before bringing them back together.
+
+Open **Settings → Study Templates** to turn off **Magnetic snapping**, change the distance from 4 to 36 screen pixels, or disable **Link contents on creation**. These choices leave existing drawings intact.
+
+Draw **Writing → Blank box** around several papers to create an outer border. The smallest eligible enclosing parent takes precedence. A child family must fit completely. Move a child outside to detach it, or move it back inside to attach it. **Select parent** steps out one level. Unlinking the outer paper releases its immediate children and handwriting while preserving each child's own contents and family connections.
+
+A crossing stroke stays independent. Indivisible groups and bound elements join only if wholly eligible. Other locked drawing objects, frame members and elbow connectors are excluded. Shrinking a paper past its linked handwriting leaves the ink visible and linked. A side resize of the outer border leaves child drawings in place.
+
+## Guides and exports
 
 | Writing | Diagrams | Study |
 | --- | --- | --- |
@@ -43,19 +59,25 @@ The command palette also offers **Choose a study template**, **Show or hide all 
 | Double-spaced | Graph paper | Question & answer |
 | Blank box | Cartesian axes | Working & answer |
 
-## How linking works
+Guide settings apply to the selected paper. Adjust pattern, spacing, thickness, colour, opacity, margins and border. Clear **Equal spacing** for separate horizontal and vertical controls where available. Use **Save as preset** and the **Saved** picker tab for presets, recent choices and favourites.
 
-- New boxes are unlinked. Moving or resizing one leaves existing drawings alone. Guide spacing stays fixed.
-- A linked corner scales the contents and guide spacing proportionally. Side handles maintain the grid phase. Ink outside a shrunken box remains visible and linked.
-- A crossing stroke stays independent. Groups and bound objects join only when wholly eligible. Locked items, frames and their members, elbow connectors and other templates are excluded. An item belongs to only one paper. New objects inside overlapping linked papers go to the smallest eligible one.
-- Use the companion's move handle and Duplicate control for linked boxes. A linked border uses Excalidraw's native lock to prevent moving the rectangle separately. Unlinking restores ordinary editing unless position lock is on. Contents can still be individually edited. Native copy/paste of a box creates an independent template without the original links.
-- Guide marks never snap the pen. Native Excalidraw grid and snap settings remain independent. PNG, SVG and image clipboard exports use the scene. Screenshots capture visible overlays, so hide the guides first.
-- Ordinary Excalidraw elements remain in the drawing if you disable the companion. Unlink and unlock first if you want the borders freely editable. Keep the original scene file for editing. An exported picture alone cannot reconstruct a template.
+The eye beside a box hides that paper's guides. The eye beside the template button hides all guides temporarily. PNG and SVG exports contain the ink and visible borders. The grid, handles, snap lines and family outlines live on an editor overlay. Screenshots capture visible controls, so deselect and hide guides first. Native Excalidraw grid settings remain independent.
 
-## Build and test
+The original scene holds the relationships. Keep it for editing. Unlink and unlock papers before disabling the companion if you want to edit their borders freely with the native tools.
 
-Use Node.js 22 or newer. Run `npm install`, then `npm test` from the repository root. The build compiles TypeScript, bundles the plugin and writes the three files to `study-templates/`. Recreate the install archive by zipping that folder with its name intact. The plugin requires no network service.
+## Build and verify
 
-The optional browser checks use your own trusted local copy of Excalidraw 2.30.0. Install Playwright with `npm install --no-save playwright`. Set `EXCALIDRAW_PLUGIN_DIR` to the installed Excalidraw plugin folder containing its main.js and styles.css. Run `node checks/integrate.cjs` and `node checks/tablet.cjs` with Edge installed, or set `BROWSER_CHANNEL` to `chrome` for Chrome. They load the bundled React and editor code in an isolated browser, substitute the Obsidian workspace and rectangle factory and create temporary in-memory drawings. They never open vault notes. No third-party editor bundle is included here.
+Use Node.js 22 or newer. Run `npm install` and `npm test` from the repository root. The build compiles TypeScript, bundles the plugin and writes the three installable files to `study-templates/`. Zip that folder with its name intact to recreate the download. No network service is needed at runtime.
 
-**Device checks still needed** on iPadOS include Pencil hover and palm rejection, two-finger pinch zoom, split-screen placement, reopening a synced drawing on another device, clipboard export and embedded note previews. Verify a linked diagram remains aligned after a rotation, a corner scale, an edge extension and undo. The browser checks exercise simulated touch and pen events, scene restoration, zoom state, SVG and PNG exports. They do not establish physical Pencil latency or full Obsidian behaviour.
+The optional browser checks load a trusted local installation of Excalidraw 2.30.0. Install Playwright with `npm install --no-save playwright`. Set `EXCALIDRAW_PLUGIN_DIR` to the Excalidraw plugin directory containing its main.js and styles.css. Run the commands below with Edge installed, or set `BROWSER_CHANNEL` to `chrome` for Chrome.
+
+```sh
+node checks/integrate.cjs
+node checks/tablet.cjs
+node checks/families.cjs
+node checks/preferences.cjs
+```
+
+These checks exercise the bundled React editor in an isolated browser. They substitute the Obsidian workspace, plugin settings and rectangle factory and use temporary in-memory drawings. The suite covers simulated touch and pen input, settings, linking, layout changes, undo and redo, serialisation, restoration and PNG and SVG exports. No third-party editor bundle is included.
+
+**On-device checks still needed** include Pencil hover and palm rejection, two-finger pinch zoom, snap sensitivity, split-screen placement, native clipboard and note previews, and reopening a synced drawing on another device. Try resizing and rotating a linked worksheet, then undoing, before using it for important notes.

@@ -99,8 +99,10 @@ export function picker(
   choose: (item: Item) => void,
   save: Save,
   close: Save,
+  current?: Item,
+  show?: (item: Item) => void,
 ) {
-  const panel = sheet(host, "Study templates", close);
+  const panel = sheet(host, current ? "Choose adjacent paper" : "Study templates", close);
   const nav = el(panel, "div", "tabs");
   const list = el(panel, "div", "scroll");
   const categories = ["Writing", "Diagrams", "Study", "Saved"];
@@ -124,6 +126,7 @@ export function picker(
         border: { ...item.border },
       }),
     );
+    if (show) select.addEventListener("pointerenter", () => show(item));
     thumbnail(select, item);
     el(select, "span", "label", item.name);
     const fav = prefs.favorites.includes(item.id);
@@ -154,6 +157,10 @@ export function picker(
     const y = keepScroll ? list.scrollTop : 0;
     tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(categories[i] === category)));
     list.replaceChildren();
+    if (current) {
+      row(current);
+      el(list, "div", "subheading", category);
+    }
     if (category === "Saved") {
       const all = [...builtins, ...prefs.presets];
       const group = (label: string, ids: string[]) => {
@@ -276,8 +283,10 @@ export function settings(
   commit: (box: any) => void,
   save: Save,
   close: Save,
+  adjacent?: Save,
 ) {
   const panel = sheet(host, "Guide settings", close);
+  if (adjacent) button(panel, "adjacent", "Add adjacent box", "＋  Add adjacent box", adjacent);
   const body = el(panel, "div", "scroll");
   const foot = el(panel, "div", "footer");
   let current = box;
@@ -408,6 +417,9 @@ export function settings(
         delete g.baseW;
         delete g.baseH;
         delete g.owner;
+        delete g.parent;
+        delete g.peers;
+        delete g.apart;
         delete g.positionLocked;
         prefs.presets.unshift({
           id: "custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),

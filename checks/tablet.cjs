@@ -48,7 +48,7 @@ require("./harness.cjs")((p) =>
       await p.evaluate(() => [s.selected, api.getAppState().penMode]),
     );
     assert.equal((await scene()).length, 1);
-    await tap("Link contents");
+    assert.equal((await scene())[0].customData.studyTemplate.linked, true);
     await stroke(250, 350, 680, 330);
     await stroke(260, 300, 520, 420);
     console.log(

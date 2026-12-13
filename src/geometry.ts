@@ -134,7 +134,7 @@ function linked(box: any, elements: any[]): any[] {
 }
 
 /** Apply a similarity transformation to the visual pivot and its local point data. */
-function transformed(e: any, map: (p: Point) => Point, delta: number, scale: number): any {
+export function transformed(e: any, map: (p: Point) => Point, delta: number, scale: number): any {
   const axis = pivot(e);
   const origin = minus(map(plus(e, axis)), times(axis, scale));
   const result = { ...e, ...origin, angle: delta ? angle((e.angle || 0) + delta) : e.angle };
@@ -218,7 +218,9 @@ export function transform(box: any, handle: string, start: Point, end: Point, el
 }
 
 export function duplicate(box: any, elements: any[], makeId: () => string): any[] {
-  const originals = [box, ...linked(box, elements)];
+  return duplicateRecords([box, ...linked(box, elements)], makeId);
+}
+export function duplicateRecords(originals: any[], makeId: () => string) {
   const ids = new Map(originals.map((e) => [e.id, makeId()]));
   const groups = new Map<string, string>();
   const copies = originals.map((original) => {
@@ -246,6 +248,15 @@ export function duplicate(box: any, elements: any[], makeId: () => string): any[
       }
     return copy;
   });
-  copies[0].customData.studyTemplate.ids = copies.slice(1).map((e) => e.id);
+  for (const e of copies) {
+    const g = e.customData?.studyTemplate;
+    if (!g) continue;
+    g.owner = e.id;
+    g.ids = g.linked ? g.ids.map((id) => ids.get(id)).filter(Boolean) : [];
+    g.peers = (g.peers || []).map((id) => ids.get(id)).filter(Boolean);
+    g.parent = ids.get(g.parent) || null;
+    g.apart = [];
+    e.locked = !!(g.linked || g.positionLocked || g.parent || g.peers.length);
+  }
   return copies;
 }

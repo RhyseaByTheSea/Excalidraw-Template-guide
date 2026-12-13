@@ -6,8 +6,10 @@ exports.local = local;
 exports.world = world;
 exports.contains = contains;
 exports.eligible = eligible;
+exports.transformed = transformed;
 exports.transform = transform;
 exports.duplicate = duplicate;
+exports.duplicateRecords = duplicateRecords;
 const tau = 2 * Math.PI;
 const angle = (a) => ((a % tau) + tau) % tau;
 const plus = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
@@ -215,7 +217,9 @@ function transform(box, handle, start, end, elements) {
     ];
 }
 function duplicate(box, elements, makeId) {
-    const originals = [box, ...linked(box, elements)];
+    return duplicateRecords([box, ...linked(box, elements)], makeId);
+}
+function duplicateRecords(originals, makeId) {
     const ids = new Map(originals.map((e) => [e.id, makeId()]));
     const groups = new Map();
     const copies = originals.map((original) => {
@@ -246,15 +250,359 @@ function duplicate(box, elements, makeId) {
             }
         return copy;
     });
-    copies[0].customData.studyTemplate.ids = copies.slice(1).map((e) => e.id);
+    for (const e of copies) {
+        const g = e.customData?.studyTemplate;
+        if (!g)
+            continue;
+        g.owner = e.id;
+        g.ids = g.linked ? g.ids.map((id) => ids.get(id)).filter(Boolean) : [];
+        g.peers = (g.peers || []).map((id) => ids.get(id)).filter(Boolean);
+        g.parent = ids.get(g.parent) || null;
+        g.apart = [];
+        e.locked = !!(g.linked || g.positionLocked || g.parent || g.peers.length);
+    }
     return copies;
 }
+
+},
+"./layout":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Layout = void 0;
+const geometry_1 = require("./geometry");
+const scene_1 = require("./scene");
+const spatial_1 = require("./spatial");
+const peers = (b) => (Array.isArray((0, scene_1.meta)(b)?.peers) ? (0, scene_1.meta)(b).peers : []);
+const nativeLock = (b) => !!((0, scene_1.meta)(b).linked || (0, scene_1.meta)(b).positionLocked || (0, scene_1.meta)(b).parent || peers(b).length);
+const area = (b) => b.width * b.height;
+const ids = (boxes) => new Set(boxes.map((b) => b.id));
+/** A transaction on an immutable snapshot. Direct edges are reciprocal.
+ * Parent links point from every member of a nested component to its container.
+ * Only explicit edits are written back. Opening an old drawing never rewrites it. */
+class Layout {
+    constructor(all) {
+        this.all = all;
+        this.boxes = new Map();
+        this.edits = new Map();
+        for (const e of all)
+            if ((0, scene_1.isBox)(e))
+                this.boxes.set(e.id, (0, scene_1.own)(e));
+    }
+    get list() {
+        return Array.from(this.boxes.values());
+    }
+    get changes() {
+        return Array.from(this.edits.values());
+    }
+    get(id) {
+        return this.boxes.get(id);
+    }
+    put(e) {
+        if ((0, scene_1.isBox)(e)) {
+            e = { ...e, locked: nativeLock(e) };
+            this.boxes.set(e.id, e);
+        }
+        this.edits.set(e.id, e);
+    }
+    set(id, fields) {
+        this.put((0, scene_1.patch)(this.get(id), fields));
+    }
+    family(id) {
+        const found = new Set([id]);
+        for (const k of found)
+            for (const n of peers(this.get(k)))
+                if (this.boxes.has(n) && peers(this.get(n)).includes(k))
+                    found.add(n);
+        return Array.from(found, (k) => this.get(k)).filter(Boolean);
+    }
+    // Follow child edges only in the downward direction. Use a visited set so
+    // malformed references and cycles cannot transform the same object twice.
+    subtree(roots) {
+        const found = ids(roots);
+        const children = new Map();
+        for (const e of this.boxes.values()) {
+            const p = (0, scene_1.meta)(e).parent;
+            if (!p)
+                continue;
+            if (!children.has(p))
+                children.set(p, []);
+            children.get(p).push(e.id);
+        }
+        for (const id of found)
+            if ((0, scene_1.meta)(this.get(id))?.linked)
+                for (const child of children.get(id) || [])
+                    found.add(child);
+        return Array.from(found, (id) => this.get(id));
+    }
+    records(roots) {
+        const boxes = this.subtree(roots), ink = new Set();
+        for (const b of boxes)
+            if ((0, scene_1.meta)(b).linked)
+                for (const id of (0, scene_1.meta)(b).ids)
+                    ink.add(id);
+        return [...boxes, ...this.all.filter((e) => !e.isDeleted && !(0, scene_1.isBox)(e) && ink.has(e.id))];
+    }
+    duplicate(id, whole = true) {
+        const used = ids(this.all);
+        const makeId = () => {
+            let key = "";
+            do {
+                key = Array.from(crypto.getRandomValues(new Uint8Array(8)), (v) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[v % 62]).join("");
+            } while (used.has(key));
+            used.add(key);
+            return key;
+        };
+        return (0, geometry_1.duplicateRecords)(this.records(whole ? this.family(id) : [this.get(id)]), makeId);
+    }
+    parentOf(group) {
+        const excluded = ids(this.subtree(group));
+        return (this.list
+            .filter((b) => (0, scene_1.meta)(b).linked && !excluded.has(b.id) && group.every((c) => (0, spatial_1.surrounds)(b, c)))
+            .sort((a, b) => area(a) - area(b))[0]?.id || null);
+    }
+    reparent(id) {
+        const group = this.family(id), parent = this.parentOf(group);
+        for (const b of group)
+            if (((0, scene_1.meta)(b).parent || null) !== parent)
+                this.set(b.id, { parent });
+    }
+    connect(a, b) {
+        if (a === b || !this.get(a) || !this.get(b))
+            return false;
+        const left = this.family(a), right = this.family(b);
+        if (peers(this.get(a)).includes(b))
+            return false;
+        if (!left.some((e) => e.id === b) &&
+            (this.subtree(left).some((e) => e.id === b) || this.subtree(right).some((e) => e.id === a)))
+            return false;
+        for (const [id, other] of [
+            [a, b],
+            [b, a],
+        ]) {
+            const box = this.get(id);
+            this.set(id, {
+                peers: [...peers(box), other],
+                apart: ((0, scene_1.meta)(box).apart || []).filter((k) => k !== other),
+            });
+        }
+        this.reparent(a);
+        return true;
+    }
+    unlink(id, whole = false, tol = 14) {
+        const group = this.family(id);
+        for (const box of group) {
+            const remain = whole || box.id === id ? [] : peers(box).filter((n) => n !== id);
+            this.set(box.id, { peers: remain });
+        }
+        // Keep coincident neighbours apart until the user actually separates them.
+        for (const box of group) {
+            const still = ids(this.family(box.id));
+            const apart = new Set((0, scene_1.meta)(box).apart || []);
+            for (const other of group)
+                if (!still.has(other.id) && (0, spatial_1.candidates)(box, other, tol).length)
+                    apart.add(other.id);
+            this.set(box.id, { apart: [...apart] });
+        }
+    }
+    release(id) {
+        for (const box of this.list)
+            if ((0, scene_1.meta)(box).parent === id)
+                this.set(box.id, { parent: null });
+    }
+    remove(id) {
+        this.unlink(id);
+        this.release(id);
+        for (const b of this.list)
+            if ((0, scene_1.meta)(b).apart?.includes(id))
+                this.set(b.id, { apart: (0, scene_1.meta)(b).apart.filter((k) => k !== id) });
+        this.put({ ...this.get(id), isDeleted: true });
+        this.boxes.delete(id);
+    }
+    toggleContents(id) {
+        if ((0, scene_1.meta)(this.get(id)).linked) {
+            this.set(id, { linked: false, ids: [] });
+            this.release(id);
+        }
+        else {
+            this.set(id, { linked: true });
+            this.capture(id);
+        }
+    }
+    capture(id) {
+        const box = this.get(id);
+        if (!(0, scene_1.meta)(box).linked)
+            return;
+        const seen = ids(this.family(id));
+        for (const candidate of this.list) {
+            if (seen.has(candidate.id) || !(0, spatial_1.surrounds)(box, candidate))
+                continue;
+            const group = this.family(candidate.id);
+            group.forEach((e) => seen.add(e.id));
+            if (this.parentOf(group) === id)
+                this.reparent(candidate.id);
+        }
+        // A new inner paper can take ownership from its enclosing ancestors,
+        // never from an unrelated or smaller paper.
+        const ancestors = new Set();
+        let parent = (0, scene_1.meta)(box).parent;
+        while (parent && this.get(parent) && !ancestors.has(parent)) {
+            ancestors.add(parent);
+            parent = (0, scene_1.meta)(this.get(parent)).parent;
+        }
+        const unavailable = new Set();
+        for (const b of this.list)
+            if (b.id !== id && !ancestors.has(b.id) && (0, scene_1.meta)(b).linked)
+                for (const k of (0, scene_1.meta)(b).ids)
+                    unavailable.add(k);
+        const ink = (0, geometry_1.eligible)(box, this.all, unavailable), claimed = new Set(ink);
+        this.set(id, { ids: ink });
+        for (const k of ancestors) {
+            const old = (0, scene_1.meta)(this.get(k)).ids, remaining = old.filter((n) => !claimed.has(n));
+            if (old.length !== remaining.length)
+                this.set(k, { ids: remaining });
+        }
+    }
+    insert(b, target) {
+        this.put(b);
+        if (!target || !this.connect(b.id, target))
+            this.reparent(b.id);
+        this.capture(b.id);
+        return this.get(b.id);
+    }
+    checkSeparation(id, tol, released) {
+        for (const b of this.family(id))
+            for (const k of (0, scene_1.meta)(b).apart || []) {
+                if (!this.get(k) || !(0, spatial_1.candidates)(b, this.get(k), tol).length)
+                    released.add(JSON.stringify([b.id, k]));
+            }
+    }
+    snap(id, tol, released) {
+        const family = this.family(id), skip = ids(this.subtree(family));
+        const existing = this.list.filter((b) => !skip.has(b.id));
+        // A new container around an existing paper takes precedence over a snap.
+        if (family.some((m) => existing.some((b) => (0, spatial_1.surrounds)(m, b))))
+            return null;
+        const parent = this.parentOf(family);
+        const others = existing.filter((b) => !family.some((m) => (0, spatial_1.surrounds)(b, m)) && (!parent || (0, spatial_1.surrounds)(this.get(parent), b)));
+        const snap = (0, spatial_1.findSnap)(family, others, tol, released);
+        if (!snap)
+            return null;
+        if (parent && family.some((b) => !(0, spatial_1.surrounds)(this.get(parent), (0, spatial_1.shift)(b, snap.offset))))
+            return null;
+        const active = ids(this.records(family));
+        for (const e of this.changes)
+            if (active.has(e.id))
+                this.put((0, spatial_1.shift)(e, snap.offset));
+        return snap;
+    }
+    finishMove(id, tol, snap, released) {
+        const family = this.family(id);
+        for (const b of family)
+            for (const k of (0, scene_1.meta)(b).apart || []) {
+                const other = this.get(k);
+                if (other && !released?.has(JSON.stringify([b.id, k])) && (0, spatial_1.candidates)(b, other, tol).length)
+                    continue;
+                for (const [x, y] of [
+                    [b.id, k],
+                    [k, b.id],
+                ])
+                    if (this.get(x))
+                        this.set(x, { apart: ((0, scene_1.meta)(this.get(x)).apart || []).filter((n) => n !== y) });
+            }
+        if (!snap || !this.connect(snap.moving, snap.target))
+            this.reparent(id);
+    }
+    // Return the blocking template, if any. No partial edits are allowed.
+    transform(id, handle, start, end) {
+        const root = this.get(id), family = this.family(id);
+        if (handle.length === 1)
+            return this.side(root, family, handle, start, end);
+        const items = this.records(family);
+        const blocked = items.find((e) => (0, scene_1.meta)(e)?.positionLocked);
+        if (blocked)
+            return blocked;
+        if (handle === "move") {
+            const offset = (0, spatial_1.add)(end, (0, spatial_1.mul)(start, -1));
+            for (const e of items)
+                this.put((0, spatial_1.shift)(e, offset));
+        }
+        else if (handle === "rotate") {
+            const c = (0, spatial_1.center)(root), theta = (p) => Math.atan2(p.y - c.y, p.x - c.x);
+            const delta = theta(end) - theta(start), cos = Math.cos(delta), sin = Math.sin(delta);
+            const map = (p) => ({
+                x: c.x + (p.x - c.x) * cos - (p.y - c.y) * sin,
+                y: c.y + (p.x - c.x) * sin + (p.y - c.y) * cos,
+            });
+            for (const e of items)
+                this.put((0, geometry_1.transformed)(e, map, delta, 1));
+        }
+        else if (!(0, scene_1.meta)(root).linked && family.length === 1) {
+            this.put((0, geometry_1.transform)(root, handle, start, end, [])[0]);
+        }
+        else {
+            const next = (0, geometry_1.transform)((0, scene_1.patch)(root, { linked: true }), handle, start, end, [])[0];
+            const anchor = (0, geometry_1.world)(root, {
+                x: handle.includes("w") ? root.width : 0,
+                y: handle.includes("n") ? root.height : 0,
+            });
+            const scale = Math.max(next.width / root.width, ...items.filter(scene_1.isBox).map((b) => Math.min(1, 16 / Math.min(b.width, b.height))));
+            const map = (p) => (0, spatial_1.add)(anchor, (0, spatial_1.mul)((0, spatial_1.add)(p, (0, spatial_1.mul)(anchor, -1)), scale));
+            for (const e of items) {
+                const out = (0, geometry_1.transformed)(e, map, 0, scale), g = (0, scene_1.meta)(e);
+                this.put(g ? (0, scene_1.patch)(out, { ox: (g.ox || 0) * scale, oy: (g.oy || 0) * scale, scale: g.scale * scale }) : out);
+            }
+        }
+        return null;
+    }
+    side(root, family, side, start, end) {
+        if ((0, scene_1.meta)(root).positionLocked)
+            return root;
+        const n = (0, spatial_1.direction)(root, side), axis = ["w", "e"].includes(side) ? "width" : "height";
+        const next = (0, geometry_1.transform)(root, side, start, end, [])[0];
+        const delta = next[axis] - root[axis];
+        const moving = new Set([root.id]);
+        for (const k of moving)
+            for (const b of family)
+                if (!moving.has(b.id) && (0, spatial_1.touches)(this.get(k), b, n))
+                    moving.add(b.id);
+        const pushed = family.filter((b) => b.id !== root.id && moving.has(b.id));
+        const records = this.records(pushed);
+        const locked = records.find((e) => (0, scene_1.meta)(e)?.positionLocked);
+        if (locked)
+            return locked;
+        let limit = Math.abs(delta);
+        const velocity = (0, spatial_1.mul)(n, Math.sign(delta));
+        for (const obstacle of family.filter((b) => !moving.has(b.id))) {
+            if (delta > 0 && !(0, spatial_1.intersects)(root, obstacle) && (0, spatial_1.intersects)(next, obstacle)) {
+                let lo = 0, hi = limit;
+                for (let i = 0; i < 35; i++) {
+                    const mid = (lo + hi) / 2;
+                    const test = (0, geometry_1.transform)(root, side, start, (0, spatial_1.add)(start, (0, spatial_1.mul)(n, mid)), [])[0];
+                    if ((0, spatial_1.intersects)(test, obstacle))
+                        hi = mid;
+                    else
+                        lo = mid;
+                }
+                limit = lo;
+            }
+            for (const b of pushed)
+                if (!(0, spatial_1.intersects)(b, obstacle))
+                    limit = Math.min(limit, (0, spatial_1.travel)(b, obstacle, velocity, limit));
+        }
+        const offset = (0, spatial_1.mul)(velocity, limit);
+        this.put((0, geometry_1.transform)(root, side, start, (0, spatial_1.add)(start, offset), [])[0]);
+        for (const e of records)
+            this.put((0, spatial_1.shift)(e, offset));
+        return null;
+    }
+}
+exports.Layout = Layout;
 
 },
 "./main":function(module,exports,require){
 "use strict";
 const session_1 = require("./session");
-const { Plugin, Notice } = require("obsidian");
+const { Plugin, Notice, PluginSettingTab, Setting } = require("obsidian");
 class StudyTemplates extends Plugin {
     constructor() {
         super(...arguments);
@@ -266,7 +614,43 @@ class StudyTemplates extends Plugin {
         };
     }
     async onload() {
-        this.prefs = { recent: [], favorites: [], presets: [], ...(await this.loadData()) };
+        this.prefs = {
+            snap: true,
+            sensitivity: 14,
+            linkOnCreate: true,
+            recent: [],
+            favorites: [],
+            presets: [],
+            ...(await this.loadData()),
+        };
+        const prefs = this.prefs, save = this.save;
+        if (PluginSettingTab)
+            this.addSettingTab(new (class extends PluginSettingTab {
+                constructor(app, plugin) {
+                    super(app, plugin);
+                }
+                display() {
+                    const host = this.containerEl;
+                    host.replaceChildren();
+                    const toggle = (name, key) => new Setting(host).setName(name).addToggle((t) => t.setValue(prefs[key]).onChange((v) => {
+                        prefs[key] = v;
+                        save();
+                    }));
+                    toggle("Link contents on creation", "linkOnCreate");
+                    toggle("Magnetic snapping", "snap");
+                    new Setting(host)
+                        .setName("Snap distance")
+                        .setDesc("Screen pixels at any zoom level")
+                        .addSlider((s) => s
+                        .setLimits(4, 36, 1)
+                        .setValue(prefs.sensitivity)
+                        .setDynamicTooltip()
+                        .onChange((v) => {
+                        prefs.sensitivity = v;
+                        save();
+                    }));
+                }
+            })(this.app, this));
         this.addCommand({
             id: "pick",
             name: "Choose a study template",
@@ -420,8 +804,8 @@ function thumbnail(parent, item) {
         ctx.strokeRect(1, 1, c.width - 2, c.height - 2);
     }
 }
-function picker(host, prefs, choose, save, close) {
-    const panel = sheet(host, "Study templates", close);
+function picker(host, prefs, choose, save, close, current, show) {
+    const panel = sheet(host, current ? "Choose adjacent paper" : "Study templates", close);
     const nav = el(panel, "div", "tabs");
     const list = el(panel, "div", "scroll");
     const categories = ["Writing", "Diagrams", "Study", "Saved"];
@@ -441,6 +825,8 @@ function picker(host, prefs, choose, save, close) {
             g: { ...item.g, ids: [] },
             border: { ...item.border },
         }));
+        if (show)
+            select.addEventListener("pointerenter", () => show(item));
         thumbnail(select, item);
         el(select, "span", "label", item.name);
         const fav = prefs.favorites.includes(item.id);
@@ -471,6 +857,10 @@ function picker(host, prefs, choose, save, close) {
         const y = keepScroll ? list.scrollTop : 0;
         tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(categories[i] === category)));
         list.replaceChildren();
+        if (current) {
+            row(current);
+            el(list, "div", "subheading", category);
+        }
         if (category === "Saved") {
             const all = [...builtins, ...prefs.presets];
             const group = (label, ids) => {
@@ -562,8 +952,10 @@ function colour(parent, label, initial, auto, apply) {
     });
     input.addEventListener("change", () => apply(input.value, true));
 }
-function settings(host, box, prefs, preview, commit, save, close) {
+function settings(host, box, prefs, preview, commit, save, close, adjacent) {
     const panel = sheet(host, "Guide settings", close);
+    if (adjacent)
+        button(panel, "adjacent", "Add adjacent box", "＋  Add adjacent box", adjacent);
     const body = el(panel, "div", "scroll");
     const foot = el(panel, "div", "footer");
     let current = box;
@@ -683,6 +1075,9 @@ function settings(host, box, prefs, preview, commit, save, close) {
                 delete g.baseW;
                 delete g.baseH;
                 delete g.owner;
+                delete g.parent;
+                delete g.peers;
+                delete g.apart;
                 delete g.positionLocked;
                 prefs.presets.unshift({
                     id: "custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
@@ -970,6 +1365,7 @@ exports.bounds = bounds;
 exports.coords = coords;
 exports.paint = paint;
 const geometry_1 = require("./geometry");
+const layout_1 = require("./layout");
 const scene_1 = require("./scene");
 const patterns_1 = require("./patterns");
 function project(p, state) {
@@ -1003,7 +1399,7 @@ function coords(box, state) {
     points.rotate = { x: points.n.x + Math.sin(box.angle) * 42, y: points.n.y - Math.cos(box.angle) * 42 };
     return points;
 }
-function paint(canvas, state, boxes, selected, preview, hidden) {
+function paint(canvas, state, boxes, selected, preview, hidden, snapLine) {
     if (!boxes.length && !preview.length) {
         if (canvas.width)
             canvas.width = 0;
@@ -1028,9 +1424,10 @@ function paint(canvas, state, boxes, selected, preview, hidden) {
         { x: 0, y: height },
         { x: width, y: height },
     ].map((p) => unproject(p, state));
+    const family = new Set(selected ? new layout_1.Layout(boxes).family(selected).map((b) => b.id) : []);
     const draw = (box, draft) => {
         const g = (0, scene_1.meta)(box);
-        const active = box.id === selected || draft;
+        const active = box.id === selected || draft || family.has(box.id);
         if (!active && (hidden || !g.visible))
             return;
         const origin = project((0, geometry_1.world)(box, { x: 0, y: 0 }), state);
@@ -1041,6 +1438,11 @@ function paint(canvas, state, boxes, selected, preview, hidden) {
         ctx.translate(origin.x, origin.y);
         ctx.rotate(box.angle);
         ctx.scale(z, z);
+        if (draft) {
+            ctx.fillStyle = dark ? "#779bff21" : "#436ae912";
+            ctx.fillRect(0, 0, box.width, box.height);
+            ctx.globalAlpha = 0.8;
+        }
         if (!hidden)
             (0, patterns_1.drawPattern)(ctx, box.width, box.height, g, dark, z, clip);
         if (draft && box.strokeColor !== "transparent") {
@@ -1051,10 +1453,12 @@ function paint(canvas, state, boxes, selected, preview, hidden) {
         }
         if (active) {
             ctx.strokeStyle = dark ? "#90baff" : "#4269dd";
-            ctx.lineWidth = 1.5 / z;
+            if (box.id !== selected && selected)
+                ctx.globalAlpha = 0.52;
+            ctx.lineWidth = (box.id === selected ? 2 : 1.3) / z;
             ctx.setLineDash([5 / z, 4 / z]);
             ctx.strokeRect(-3 / z, -3 / z, box.width + 6 / z, box.height + 6 / z);
-            if (!g.positionLocked && selected) {
+            if (!g.positionLocked && selected === box.id) {
                 ctx.setLineDash([]);
                 ctx.beginPath();
                 ctx.moveTo(box.width / 2, 0);
@@ -1064,13 +1468,28 @@ function paint(canvas, state, boxes, selected, preview, hidden) {
         }
         ctx.restore();
     };
+    const drafts = new Map(preview.filter((e) => (0, scene_1.meta)(e)).map((e) => [e.id, e]));
     for (const box of boxes)
-        if (box.id !== preview[0]?.id)
+        if (!drafts.has(box.id))
             draw(box, false);
-    if (preview.length)
-        draw(preview[0], true);
+    for (const box of drafts.values())
+        draw(box, true);
+    if (snapLine) {
+        const [a, b] = snapLine.map((p) => project(p, state));
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = dark ? "#62f3cf" : "#028573";
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        ctx.stroke();
+        ctx.restore();
+    }
     // Show transformed outlines without committing interim geometry to the editor's history.
-    for (const e of preview.slice(1)) {
+    for (const e of preview) {
+        if ((0, scene_1.meta)(e))
+            continue;
         ctx.save();
         ctx.scale(z, z);
         ctx.translate(state.scrollX, state.scrollY);
@@ -1129,7 +1548,10 @@ function patch(e, fields) {
 function own(e) {
     const g = (0, exports.meta)(e);
     return g.owner && g.owner !== e.id
-        ? { ...patch(e, { owner: e.id, linked: false, ids: [] }), locked: !!g.positionLocked }
+        ? {
+            ...patch(e, { owner: e.id, linked: false, ids: [], peers: [], parent: null, apart: [] }),
+            locked: !!g.positionLocked,
+        }
         : e;
 }
 function claimedByOthers(box, boxes) {
@@ -1209,6 +1631,9 @@ class Scene {
         return e && isBox(e) ? own(e) : null;
     }
     create(preview) {
+        this.add([this.make(preview)]);
+    }
+    make(preview) {
         this.ea.clear();
         const id = this.ea.addRect(preview.x, preview.y, preview.width, preview.height);
         const rectangle = {
@@ -1218,18 +1643,18 @@ class Scene {
             roughness: 0,
             roundness: null,
             backgroundColor: "transparent",
-            locked: false,
+            locked: !!(0, exports.meta)(preview).linked,
         };
         this.ea.clear();
-        this.add([patch(rectangle, { owner: id })]);
+        return patch(rectangle, { owner: id });
     }
     add(newItems) {
         const all = this.api.getSceneElementsIncludingDeleted();
         this.update([...all, ...newItems], "IMMEDIATELY");
     }
-    commit(changes, capture = "IMMEDIATELY") {
+    commit(changes, capture = "IMMEDIATELY", additions = []) {
         const edits = new Map(changes.map((e) => [e.id, e]));
-        if (!edits.size)
+        if (!edits.size && !additions.length)
             return;
         const elements = this.api.getSceneElementsIncludingDeleted().map((e) => {
             if (e.isDeleted || !edits.has(e.id))
@@ -1241,7 +1666,7 @@ class Scene {
                 updated: Date.now(),
             };
         });
-        this.update(elements, capture);
+        this.update([...elements, ...additions], capture);
     }
     update(elements, captureUpdate) {
         if (this.api !== this.view.excalidrawAPI || this.api.getAppState().viewModeEnabled)
@@ -1257,6 +1682,9 @@ exports.Scene = Scene;
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Session = void 0;
+const layout_1 = require("./layout");
+const patterns_1 = require("./patterns");
+const spatial_1 = require("./spatial");
 const geometry_1 = require("./geometry");
 const scene_1 = require("./scene");
 const render_1 = require("./render");
@@ -1393,6 +1821,7 @@ class Session {
             this.restoreTouch();
             this.select("");
         };
+        this.linkFrom = "";
         this.pixel = (e) => {
             const r = this.layer.getBoundingClientRect();
             return { x: e.clientX - r.left, y: e.clientY - r.top };
@@ -1427,6 +1856,16 @@ class Session {
                 return;
             const pixel = this.pixel(e), start = (0, render_1.unproject)(pixel, this.state);
             const b = this.hit(start);
+            if (this.linkFrom) {
+                if (e.pointerType === "touch")
+                    this.protectTouch();
+                else {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                }
+                this.tap = { pixel, id: e.pointerId, time: e.timeStamp, box: b?.id || "", link: true };
+                return;
+            }
             const handleBox = grip && this.scene.get(this.selected || this.hover);
             const selection = this.state.activeTool.type === "selection";
             const rel = b && (0, geometry_1.local)(b, start);
@@ -1445,7 +1884,8 @@ class Session {
                     start,
                     box,
                     handle: grip || "move",
-                    all: this.scene.all(),
+                    // Pointer previews need only the papers and their linked drawings.
+                    records: this.dragRecords(box),
                     pixel,
                 };
                 try {
@@ -1518,19 +1958,26 @@ class Session {
                 const result = this.preview;
                 this.preview = [];
                 this.drag = null;
+                const live = new Map(this.scene.all().map((e) => [e.id, e.versionNonce]));
+                if (d.locked)
+                    return this.warnLock(d.locked);
                 if (this.armed) {
-                    if (result[0].width >= 16 && result[0].height >= 16) {
-                        const id = this.armed.id;
-                        this.scene.create(result[0]);
-                        this.plugin.prefs.recent = [id, ...this.plugin.prefs.recent.filter((i) => i !== id)].slice(0, 6);
-                        this.plugin.save();
+                    if (result[0]?.width >= 16 && result[0].height >= 16) {
+                        if (!d.snap || live.get(d.snap.target) === d.layout.get(d.snap.target)?.versionNonce)
+                            this.addPaper(result[0], this.armed.id, d.snap?.target);
+                        else
+                            new Notice("The snap target changed. Please place the box again.");
                         this.disarm();
                     }
                 }
                 else if (distance(p, d.pixel) > 1) {
-                    const live = new Map(this.scene.all().map((e) => [e.id, e.versionNonce]));
-                    if (result.every((e) => live.get(e.id) === e.versionNonce))
-                        this.scene.commit(result);
+                    const layout = d.layout;
+                    if (d.handle === "move")
+                        layout.finishMove(d.box.id, this.tolerance, d.snap, d.released);
+                    else
+                        layout.reparent(d.box.id);
+                    if (layout.changes.every((e) => live.get(e.id) === e.versionNonce))
+                        this.scene.commit(layout.changes);
                     else
                         new Notice("The drawing changed during the gesture. Please try again.");
                 }
@@ -1543,7 +1990,10 @@ class Session {
                 const t = this.tap;
                 this.tap = null;
                 if (e.timeStamp - t.time < 500 && distance(t.pixel, this.pixel(e)) <= 7 && !this.touches.size) {
-                    this.select(t.box);
+                    if (t.link && this.linkFrom)
+                        this.linkTo(t.box);
+                    else
+                        this.select(t.box);
                 }
             }
             if (this.fresh.size)
@@ -1588,22 +2038,26 @@ class Session {
         tool("move", "Drag to move", "move", () => { });
         this.tools.move.dataset.grip = "move";
         tool("link", "Link contents", "link-2", (b) => {
-            const next = (0, scene_1.toggleLink)(b, this.scene.all(), this.boxes);
-            this.scene.commit([next]);
+            const layout = new layout_1.Layout(this.scene.all());
+            layout.toggleContents(b.id);
+            const next = layout.get(b.id);
+            this.scene.commit(layout.changes);
             new Notice((0, scene_1.meta)(next).linked
                 ? "Linked " + (0, scene_1.meta)(next).ids.length + " items. New enclosed strokes will join automatically."
                 : "Contents unlinked", 2000);
         });
+        tool("family", "Link boxes", "combine", (b) => this.startLink(b));
+        tool("parent", "Select parent", "corner-left-up", (b) => this.select((0, scene_1.meta)(b).parent));
         tool("settings", "Guide settings", "sliders-horizontal", (b) => this.edit(b));
         tool("eye", "Hide guides", "eye", (b) => this.scene.commit([(0, scene_1.patch)(b, { visible: !(0, scene_1.meta)(b).visible })]));
         tool("copy", "Duplicate template", "copy", (b) => {
-            const copies = (0, scene_1.copyPaper)(b, this.scene.all());
-            this.scene.add(copies);
-            this.select(copies[0].id);
+            this.duplicateBox(b, false);
         });
         tool("lock", "Lock position", "lock-open", (b) => {
             const positionLocked = !(0, scene_1.meta)(b).positionLocked;
-            this.scene.commit([{ ...(0, scene_1.patch)(b, { positionLocked }), locked: positionLocked || (0, scene_1.meta)(b).linked }]);
+            const l = new layout_1.Layout(this.scene.all());
+            l.set(b.id, { positionLocked });
+            this.scene.commit(l.changes);
         });
         tool("more", "More actions", "ellipsis", (b) => this.more(b));
         this.dock = div(this.layer, "dock");
@@ -1688,17 +2142,22 @@ class Session {
     render() {
         const s = this.state;
         const read = this.readOnly;
-        this.dock.hidden = read || !!this.armed;
+        this.dock.hidden = read || !!this.armed || !!this.linkFrom;
         const id = read ? "" : this.selected || this.hover;
         const b = id && (this.preview.find((e) => e.id === id) || this.boxes.find((e) => e.id === id));
         const w = this.layer.clientWidth, h = this.layer.clientHeight;
-        this.bar.hidden = !b || !!this.panelType || !!this.drag || !!this.armed;
+        this.bar.hidden = !!this.linkFrom || !b || !!this.panelType || !!this.drag || !!this.armed;
         this.handles.hidden =
-            !b || !this.selected || !!(0, scene_1.meta)(b)?.positionLocked || !!this.panelType || !!this.armed;
-        (0, render_1.paint)(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden);
+            !!this.linkFrom ||
+                !b ||
+                !this.selected ||
+                !!(0, scene_1.meta)(b)?.positionLocked ||
+                !!this.panelType ||
+                !!this.armed;
+        (0, render_1.paint)(this.canvas, s, this.boxes, id, this.preview, this.plugin.hidden, this.drag?.snap?.line);
         if (this.panelType) {
             this.panel.style.maxHeight = Math.max(80, h - 24) + "px";
-            const right = !b || projectCenter(b, s) < w / 2;
+            const right = !b || projectCenter(this.panelType === "adjacent" ? this.preview[0] : b, s) < w / 2;
             at(this.panel, right ? Math.max(8, w - this.panel.offsetWidth - 12) : 12, 12);
         }
         if (!b)
@@ -1713,6 +2172,8 @@ class Session {
         if (this.bar.hidden)
             return;
         this.tools.move.hidden = !!g.positionLocked;
+        this.tools.parent.hidden = !g.parent || !this.boxes.some((e) => e.id === g.parent);
+        this.tools.family.setAttribute("aria-pressed", String(!!g.peers?.length));
         const tag = [g.linked, g.visible, g.positionLocked, g.ids.length].join("-");
         if (tag !== this.lastTool) {
             this.lastTool = tag;
@@ -1722,7 +2183,7 @@ class Session {
             label(this.tools.lock, g.positionLocked ? "Unlock position" : "Lock position", g.positionLocked ? "lock" : "lock-open");
             this.tools.lock.setAttribute("aria-pressed", String(!!g.positionLocked));
         }
-        this.bar.classList.toggle("stp-wide", h < 350);
+        this.bar.classList.toggle("stp-wide", h < 432);
         const bw = this.bar.offsetWidth, bh = this.bar.offsetHeight;
         let x = rect.x + rect.width + 21;
         if (x + bw > w - 8)
@@ -1736,6 +2197,11 @@ class Session {
         this.reset();
     }
     select(id) {
+        if (this.linkFrom) {
+            this.linkFrom = "";
+            this.hint.hidden = true;
+            this.hint.replaceChildren();
+        }
         this.close();
         this.hover = "";
         this.selected = id;
@@ -1786,8 +2252,117 @@ class Session {
             }
             this.refresh();
         };
-        (0, panels_1.settings)(this.panel, b, this.plugin.prefs, (n) => apply(n, false), (n) => apply(n, true), this.plugin.save, this.close);
+        (0, panels_1.settings)(this.panel, b, this.plugin.prefs, (n) => apply(n, false), (n) => apply(n, true), this.plugin.save, this.close, () => this.directions(this.scene.get(b.id)));
         this.refresh();
+    }
+    get tolerance() {
+        return this.plugin.prefs.sensitivity / this.state.zoom.value;
+    }
+    startLink(b) {
+        this.close();
+        this.linkFrom = b.id;
+        this.hint.hidden = false;
+        this.hint.textContent = "Tap another template to link";
+        button(this.hint, "Cancel linking", "x", this.reset);
+        this.refresh();
+    }
+    linkTo(target) {
+        const source = this.linkFrom;
+        const layout = new layout_1.Layout(this.scene.all());
+        if (!target || !layout.connect(source, target)) {
+            new Notice("Choose another paper. Direct links and parent–child links cannot be repeated.", 2500);
+            return;
+        }
+        this.scene.commit(layout.changes);
+        this.select(source);
+    }
+    warnLock(b) {
+        this.select(b.id);
+        new Notice("Position locked on " +
+            patterns_1.catalog.find((c) => c.id === (0, scene_1.meta)(b).pattern)?.name +
+            ". Select the padlock to unlock it.");
+    }
+    makeDraft(bounds, item) {
+        const { width, height } = bounds;
+        const g = {
+            ...item.g,
+            linked: this.plugin.prefs.linkOnCreate,
+            ids: [],
+            parent: null,
+            peers: [],
+            apart: [],
+            owner: null,
+            positionLocked: false,
+            baseW: width / item.g.scale,
+            baseH: height / item.g.scale,
+        };
+        return { ...bounds, ...item.border, type: "rectangle", customData: { studyTemplate: g } };
+    }
+    addPaper(preview, itemId, target) {
+        const layout = new layout_1.Layout(this.scene.all());
+        const b = this.scene.make(preview);
+        const next = layout.insert(b, target);
+        this.scene.commit(layout.changes.filter((e) => e.id !== b.id), "IMMEDIATELY", [next]);
+        this.plugin.prefs.recent = [itemId, ...this.plugin.prefs.recent.filter((i) => i !== itemId)].slice(0, 6);
+        this.plugin.save();
+        return b.id;
+    }
+    directions(b) {
+        this.close();
+        this.panel.hidden = false;
+        this.panelType = "directions";
+        const panel = div(this.panel, "sheet");
+        const heading = div(panel, "heading");
+        div(heading, "title").textContent = "Add adjacent box";
+        button(heading, "Close", "x", this.close);
+        const grid = div(panel, "compass");
+        const center = div(grid, "middle");
+        center.textContent = "Current";
+        center.style.gridArea = "2 / 2";
+        for (const [side, name, area] of [
+            ["n", "Up", "1 / 2"],
+            ["w", "Left", "2 / 1"],
+            ["e", "Right", "2 / 3"],
+            ["s", "Down", "3 / 2"],
+        ]) {
+            const slot = (0, spatial_1.adjacent)(b, side);
+            const full = (0, spatial_1.blocked)(b, slot, this.boxes);
+            const el = button(grid, full ? name + " blocked" : name, "arrow-" + name.toLowerCase(), () => this.chooseAdjacent(b, side));
+            el.disabled = full;
+            el.style.gridArea = area;
+            el.appendChild(el.ownerDocument.createTextNode(full ? "Blocked" : name));
+        }
+        this.refresh();
+    }
+    chooseAdjacent(b, side) {
+        const { strokeColor, strokeStyle, strokeWidth } = b;
+        const g = (0, scene_1.meta)(b), slot = (0, spatial_1.adjacent)(b, side);
+        const current = {
+            name: "Match " + patterns_1.catalog.find((t) => t.id === g.pattern)?.name,
+            id: g.pattern,
+            g,
+            border: { strokeColor, strokeWidth, strokeStyle },
+        };
+        const show = (item) => {
+            this.preview = [this.makeDraft(slot, item)];
+            this.refresh();
+        };
+        this.panelType = "adjacent";
+        show(current);
+        (0, panels_1.picker)(this.panel, this.plugin.prefs, (item) => {
+            const source = this.scene.get(b.id);
+            if (!source || source.versionNonce !== b.versionNonce || (0, spatial_1.blocked)(source, slot, this.scene.boxes())) {
+                new Notice("Placement changed or blocked. Choose the edge again.");
+                this.close();
+                return;
+            }
+            this.select(this.addPaper(this.makeDraft(slot, item), item.id, b.id));
+        }, this.plugin.save, this.close, current, show);
+    }
+    duplicateBox(b, whole) {
+        const copies = new layout_1.Layout(this.scene.all()).duplicate(b.id, whole);
+        this.scene.add(copies);
+        this.select(copies[0].id);
     }
     more(b) {
         this.panel.hidden = false;
@@ -1798,16 +2373,41 @@ class Session {
             el.appendChild(el.ownerDocument.createTextNode(name));
         };
         action("Done", "check", () => this.select(""));
-        action("Reset rotation", "rotate-ccw", () => {
-            this.close();
-            const c = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-            this.scene.commit((0, geometry_1.transform)(b, "rotate", { x: c.x + Math.cos(b.angle), y: c.y + Math.sin(b.angle) }, { x: c.x + 1, y: c.y }, this.scene.all()));
-        });
-        if ((0, scene_1.meta)(b).positionLocked)
-            menu.lastElementChild.remove();
+        action("Add adjacent box", "plus", () => this.directions(this.scene.get(b.id)));
+        action("Link boxes", "combine", () => this.startLink(b));
+        if (new layout_1.Layout(this.boxes).family(b.id).length > 1) {
+            for (const whole of [false, true])
+                action(whole ? "Unlink entire family" : "Unlink box", "ungroup", () => {
+                    const layout = new layout_1.Layout(this.scene.all());
+                    layout.unlink(b.id, whole, this.tolerance);
+                    this.scene.commit(layout.changes);
+                    this.select(b.id);
+                });
+            action("Duplicate family", "copy-plus", () => this.duplicateBox(b, true));
+        }
+        if ((0, scene_1.meta)(b).parent)
+            action("Select parent", "corner-left-up", () => this.select((0, scene_1.meta)(b).parent));
+        if (!(0, scene_1.meta)(b).positionLocked)
+            action("Reset rotation", "rotate-ccw", () => {
+                this.close();
+                const current = this.scene.get(b.id);
+                if (!current)
+                    return;
+                const c = (0, spatial_1.center)(current);
+                const layout = new layout_1.Layout(this.scene.all());
+                const locked = layout.transform(b.id, "rotate", { x: c.x + Math.cos(current.angle), y: c.y + Math.sin(current.angle) }, { x: c.x + 1, y: c.y });
+                if (locked)
+                    return this.warnLock(locked);
+                layout.reparent(b.id);
+                this.scene.commit(layout.changes);
+            });
         action("Remove box, keep contents", "trash-2", () => {
+            const layout = new layout_1.Layout(this.scene.all());
+            if (!layout.get(b.id))
+                return this.reset();
+            layout.remove(b.id);
             this.reset();
-            this.scene.commit([{ ...b, isDeleted: true }]);
+            this.scene.commit(layout.changes);
         });
         this.refresh();
     }
@@ -1820,39 +2420,170 @@ class Session {
         if (this.last && !this.readOnly)
             this.select(this.hit(this.last)?.id || "");
     }
+    dragRecords(box) {
+        const all = this.scene.all(), layout = new layout_1.Layout(all);
+        if (!box)
+            return layout.list;
+        const ink = layout.records(layout.family(box.id)).filter((e) => !(0, scene_1.isBox)(e));
+        return [...layout.list, ...ink];
+    }
     dragTo(pixel) {
-        const d = this.drag;
-        const p = (0, render_1.unproject)(pixel, this.state);
+        const d = this.drag, p = (0, render_1.unproject)(pixel, this.state);
+        const layout = (d.layout = new layout_1.Layout(d.records));
+        d.snap = null;
         if (this.armed) {
             const width = Math.abs(d.start.x - p.x), height = Math.abs(d.start.y - p.y);
-            const g = {
-                ...this.armed.g,
-                linked: false,
-                ids: [],
-                positionLocked: false,
-                baseW: width / this.armed.g.scale,
-                baseH: height / this.armed.g.scale,
-            };
-            this.preview = [
-                {
-                    x: Math.min(d.start.x, p.x),
-                    y: Math.min(d.start.y, p.y),
-                    width,
-                    height,
-                    angle: 0,
-                    ...this.armed.border,
-                    customData: { studyTemplate: g },
-                },
-            ];
+            const draft = this.makeDraft({ x: Math.min(d.start.x, p.x), y: Math.min(d.start.y, p.y), width, height, angle: 0 }, this.armed);
+            layout.put(draft);
+            if (width >= 16 && height >= 16 && this.plugin.prefs.snap)
+                d.snap = layout.snap(draft.id, this.tolerance);
         }
-        else if (d.box)
-            this.preview = (0, geometry_1.transform)(d.box, d.handle, d.start, p, d.all);
+        else if (d.box) {
+            d.locked = layout.transform(d.box.id, d.handle, d.start, p);
+            if (!d.locked && d.handle === "move" && this.plugin.prefs.snap) {
+                d.released ?? (d.released = new Set());
+                layout.checkSeparation(d.box.id, this.tolerance, d.released);
+                d.snap = layout.snap(d.box.id, this.tolerance, d.released);
+            }
+        }
+        this.preview = layout.changes;
         this.refresh();
     }
 }
 exports.Session = Session;
 function projectCenter(b, s) {
     return (b.x + b.width / 2 + s.scrollX) * s.zoom.value;
+}
+
+},
+"./spatial":function(module,exports,require){
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.shift = exports.normal = exports.center = exports.dot = exports.mul = exports.add = exports.EPS = void 0;
+exports.axes = axes;
+exports.direction = direction;
+exports.span = span;
+exports.intersects = intersects;
+exports.surrounds = surrounds;
+exports.adjacent = adjacent;
+exports.blocked = blocked;
+exports.touches = touches;
+exports.travel = travel;
+exports.candidates = candidates;
+exports.findSnap = findSnap;
+const geometry_1 = require("./geometry");
+const scene_1 = require("./scene");
+exports.EPS = 1e-6;
+const add = (a, b) => ({ x: a.x + b.x, y: a.y + b.y });
+exports.add = add;
+const mul = (a, k) => ({ x: a.x * k, y: a.y * k });
+exports.mul = mul;
+const dot = (a, b) => a.x * b.x + a.y * b.y;
+exports.dot = dot;
+const center = (a) => ({ x: a.x + a.width / 2, y: a.y + a.height / 2 });
+exports.center = center;
+const normal = (a) => ({ x: -a.y, y: a.x });
+exports.normal = normal;
+const shift = (box, p) => ({ ...box, ...(0, exports.add)(box, p) });
+exports.shift = shift;
+function axes(b) {
+    const u = { x: Math.cos(b.angle || 0), y: Math.sin(b.angle || 0) };
+    return [u, (0, exports.normal)(u)];
+}
+function direction(b, side) {
+    const [x, y] = axes(b);
+    return { e: x, s: y, w: (0, exports.mul)(x, -1), n: (0, exports.mul)(y, -1) }[side];
+}
+function span(b, n) {
+    const [x, y] = axes(b), c = (0, exports.dot)((0, exports.center)(b), n);
+    const r = (Math.abs((0, exports.dot)(x, n)) * b.width + Math.abs((0, exports.dot)(y, n)) * b.height) / 2;
+    return { lo: c - r, hi: c + r, c };
+}
+const overlap = (a, b) => Math.min(a.hi, b.hi) - Math.max(a.lo, b.lo);
+function intersects(a, b) {
+    return [...axes(a), ...axes(b)].every((n) => overlap(span(a, n), span(b, n)) > exports.EPS);
+}
+function surrounds(a, b) {
+    return (a.width * a.height > b.width * b.height + exports.EPS &&
+        [0, b.width].every((x) => [0, b.height].every((y) => (0, geometry_1.contains)(a, (0, geometry_1.world)(b, { x, y })))));
+}
+function adjacent(b, side) {
+    const offset = (0, exports.mul)(direction(b, side), side === "w" || side === "e" ? b.width : b.height);
+    const { width, height, angle } = b;
+    return { ...(0, exports.add)(b, offset), width, height, angle };
+}
+function blocked(b, slot, boxes) {
+    return boxes.some((o) => o.id !== b.id && !surrounds(o, b) && intersects(o, slot));
+}
+function parallel(a, n) {
+    return axes(a).some((v) => Math.abs((0, exports.dot)(v, n)) < exports.EPS);
+}
+function touches(a, b, n) {
+    const t = (0, exports.normal)(n);
+    return (parallel(b, n) && Math.abs(span(a, n).hi - span(b, n).lo) < exports.EPS && overlap(span(a, t), span(b, t)) > exports.EPS);
+}
+// Swept separating-axis test. Find the first collision even if a fast drag
+// skips entirely over an obstacle between two sampled pointer positions.
+function travel(a, b, n, distance) {
+    let start = 0, end = distance;
+    for (const axis of [...axes(a), ...axes(b)]) {
+        const p = span(a, axis), q = span(b, axis), v = (0, exports.dot)(n, axis);
+        if (Math.abs(v) < exports.EPS) {
+            if (overlap(p, q) <= exports.EPS)
+                return distance;
+            continue;
+        }
+        const s = (q.lo - p.hi) / v, e = (q.hi - p.lo) / v;
+        start = Math.max(start, Math.min(s, e));
+        end = Math.min(end, Math.max(s, e));
+        if (end - start <= exports.EPS)
+            return distance;
+    }
+    return start;
+}
+function candidates(a, b, tol) {
+    if (surrounds(a, b) || surrounds(b, a))
+        return [];
+    const result = [];
+    for (const side of ["e", "s", "w", "n"]) {
+        const n = direction(a, side);
+        if (!parallel(b, n))
+            continue;
+        const face = span(b, n).lo, gap = face - span(a, n).hi;
+        if (Math.abs(gap) > tol + exports.EPS || (0, exports.dot)((0, exports.center)(b), n) <= (0, exports.dot)((0, exports.center)(a), n))
+            continue;
+        const t = (0, exports.normal)(n), p = span(a, t), q = span(b, t);
+        if (overlap(p, q) <= exports.EPS)
+            continue;
+        const offsets = [q.lo - p.lo, q.hi - p.hi, q.c - p.c].sort((a, b) => Math.abs(a) - Math.abs(b));
+        const along = Math.abs(offsets[0]) <= tol ? offsets[0] : 0;
+        const point = (v) => (0, exports.add)((0, exports.mul)(n, face), (0, exports.mul)(t, v));
+        const line = [point(Math.max(p.lo + along, q.lo)), point(Math.min(p.hi + along, q.hi))];
+        result.push({
+            moving: a.id,
+            target: b.id,
+            line,
+            offset: (0, exports.add)((0, exports.mul)(n, gap), (0, exports.mul)(t, along)),
+            cost: Math.abs(gap) + 0.1 * Math.abs(along),
+        });
+    }
+    return result;
+}
+function findSnap(movers, others, tol, released) {
+    const options = [];
+    for (const a of movers)
+        for (const b of others) {
+            if (!released?.has(JSON.stringify([a.id, b.id])) &&
+                ((0, scene_1.meta)(a)?.apart?.includes(b.id) || (0, scene_1.meta)(b)?.apart?.includes(a.id)))
+                continue;
+            options.push(...candidates(a, b, tol));
+        }
+    for (const s of options.sort((a, b) => a.cost - b.cost)) {
+        // Do not force another member through the target or an unrelated neighbour.
+        if (!movers.some((a) => others.some((b) => !surrounds(b, a) && !surrounds(a, b) && intersects((0, exports.shift)(a, s.offset), b) && !intersects(a, b))))
+            return s;
+    }
+    return null;
 }
 
 }};

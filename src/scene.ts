@@ -21,7 +21,10 @@ export function patch(e: any, fields: any) {
 export function own(e: any) {
   const g = meta(e);
   return g.owner && g.owner !== e.id
-    ? { ...patch(e, { owner: e.id, linked: false, ids: [] }), locked: !!g.positionLocked }
+    ? {
+        ...patch(e, { owner: e.id, linked: false, ids: [], peers: [], parent: null, apart: [] }),
+        locked: !!g.positionLocked,
+      }
     : e;
 }
 function claimedByOthers(box: any, boxes: any[]) {
@@ -99,6 +102,9 @@ export class Scene {
     return e && isBox(e) ? own(e) : null;
   }
   create(preview: any) {
+    this.add([this.make(preview)]);
+  }
+  make(preview: any) {
     this.ea.clear();
     const id = this.ea.addRect(preview.x, preview.y, preview.width, preview.height);
     const rectangle = {
@@ -108,18 +114,18 @@ export class Scene {
       roughness: 0,
       roundness: null,
       backgroundColor: "transparent",
-      locked: false,
+      locked: !!meta(preview).linked,
     };
     this.ea.clear();
-    this.add([patch(rectangle, { owner: id })]);
+    return patch(rectangle, { owner: id });
   }
   add(newItems: any[]) {
     const all = this.api.getSceneElementsIncludingDeleted();
     this.update([...all, ...newItems], "IMMEDIATELY");
   }
-  commit(changes: any[], capture = "IMMEDIATELY") {
+  commit(changes: any[], capture = "IMMEDIATELY", additions: any[] = []) {
     const edits = new Map(changes.map((e) => [e.id, e]));
-    if (!edits.size) return;
+    if (!edits.size && !additions.length) return;
     const elements = this.api.getSceneElementsIncludingDeleted().map((e: any) => {
       if (e.isDeleted || !edits.has(e.id)) return e;
       return {
@@ -129,7 +135,7 @@ export class Scene {
         updated: Date.now(),
       };
     });
-    this.update(elements, capture);
+    this.update([...elements, ...additions], capture);
   }
   private update(elements: any[], captureUpdate: string) {
     if (this.api !== this.view.excalidrawAPI || this.api.getAppState().viewModeEnabled) return;

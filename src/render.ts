@@ -1,4 +1,5 @@
 import { local, world } from "./geometry";
+import { Layout } from "./layout";
 import { meta } from "./scene";
 import { drawPattern } from "./patterns";
 
@@ -43,6 +44,7 @@ export function paint(
   selected: string,
   preview: any[],
   hidden: boolean,
+  snapLine?: any[],
 ) {
   if (!boxes.length && !preview.length) {
     if (canvas.width) canvas.width = 0;
@@ -71,9 +73,10 @@ export function paint(
     { x: 0, y: height },
     { x: width, y: height },
   ].map((p) => unproject(p, state));
+  const family = new Set(selected ? new Layout(boxes).family(selected).map((b) => b.id) : []);
   const draw = (box: any, draft: boolean) => {
     const g = meta(box);
-    const active = box.id === selected || draft;
+    const active = box.id === selected || draft || family.has(box.id);
     if (!active && (hidden || !g.visible)) return;
     const origin = project(world(box, { x: 0, y: 0 }), state);
     const clip = bounds(viewport.map((p) => local(box, p)));
@@ -83,6 +86,11 @@ export function paint(
     ctx.translate(origin.x, origin.y);
     ctx.rotate(box.angle);
     ctx.scale(z, z);
+    if (draft) {
+      ctx.fillStyle = dark ? "#779bff21" : "#436ae912";
+      ctx.fillRect(0, 0, box.width, box.height);
+      ctx.globalAlpha = 0.8;
+    }
     if (!hidden) drawPattern(ctx, box.width, box.height, g, dark, z, clip);
     if (draft && box.strokeColor !== "transparent") {
       ctx.strokeStyle = dark && box.strokeColor === "#1b1b1f" ? "#eee" : box.strokeColor;
@@ -92,10 +100,11 @@ export function paint(
     }
     if (active) {
       ctx.strokeStyle = dark ? "#90baff" : "#4269dd";
-      ctx.lineWidth = 1.5 / z;
+      if (box.id !== selected && selected) ctx.globalAlpha = 0.52;
+      ctx.lineWidth = (box.id === selected ? 2 : 1.3) / z;
       ctx.setLineDash([5 / z, 4 / z]);
       ctx.strokeRect(-3 / z, -3 / z, box.width + 6 / z, box.height + 6 / z);
-      if (!g.positionLocked && selected) {
+      if (!g.positionLocked && selected === box.id) {
         ctx.setLineDash([]);
         ctx.beginPath();
         ctx.moveTo(box.width / 2, 0);
@@ -105,10 +114,24 @@ export function paint(
     }
     ctx.restore();
   };
-  for (const box of boxes) if (box.id !== preview[0]?.id) draw(box, false);
-  if (preview.length) draw(preview[0], true);
+  const drafts = new Map(preview.filter((e) => meta(e)).map((e) => [e.id, e]));
+  for (const box of boxes) if (!drafts.has(box.id)) draw(box, false);
+  for (const box of drafts.values()) draw(box, true);
+  if (snapLine) {
+    const [a, b] = snapLine.map((p) => project(p, state));
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.strokeStyle = dark ? "#62f3cf" : "#028573";
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.stroke();
+    ctx.restore();
+  }
   // Show transformed outlines without committing interim geometry to the editor's history.
-  for (const e of preview.slice(1)) {
+  for (const e of preview) {
+    if (meta(e)) continue;
     ctx.save();
     ctx.scale(z, z);
     ctx.translate(state.scrollX, state.scrollY);

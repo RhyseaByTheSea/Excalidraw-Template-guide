@@ -1,6 +1,6 @@
 import { Session } from "./session";
 declare const require: any;
-const { Plugin, Notice } = require("obsidian");
+const { Plugin, Notice, PluginSettingTab, Setting } = require("obsidian");
 
 class StudyTemplates extends Plugin {
   prefs: any;
@@ -8,7 +8,51 @@ class StudyTemplates extends Plugin {
   hidden = false;
   active = true;
   async onload() {
-    this.prefs = { recent: [], favorites: [], presets: [], ...(await this.loadData()) };
+    this.prefs = {
+      snap: true,
+      sensitivity: 14,
+      linkOnCreate: true,
+      recent: [],
+      favorites: [],
+      presets: [],
+      ...(await this.loadData()),
+    };
+    const prefs = this.prefs,
+      save = this.save;
+    if (PluginSettingTab)
+      this.addSettingTab(
+        new (class extends PluginSettingTab {
+          constructor(app: any, plugin: any) {
+            super(app, plugin);
+          }
+          display() {
+            const host = this.containerEl;
+            host.replaceChildren();
+            const toggle = (name: string, key: string) =>
+              new Setting(host).setName(name).addToggle((t) =>
+                t.setValue(prefs[key]).onChange((v) => {
+                  prefs[key] = v;
+                  save();
+                }),
+              );
+            toggle("Link contents on creation", "linkOnCreate");
+            toggle("Magnetic snapping", "snap");
+            new Setting(host)
+              .setName("Snap distance")
+              .setDesc("Screen pixels at any zoom level")
+              .addSlider((s) =>
+                s
+                  .setLimits(4, 36, 1)
+                  .setValue(prefs.sensitivity)
+                  .setDynamicTooltip()
+                  .onChange((v) => {
+                    prefs.sensitivity = v;
+                    save();
+                  }),
+              );
+          }
+        })(this.app, this),
+      );
     this.addCommand({
       id: "pick",
       name: "Choose a study template",

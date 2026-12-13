@@ -23,8 +23,55 @@ module.exports = async (p, run) => {
         }
         async saveData() {}
         addCommand() {}
+        addSettingTab(tab) {
+          this.preferencesTab = tab;
+        }
         registerEvent() {}
         registerInterval() {}
+      },
+      PluginSettingTab: class {
+        containerEl = document.createElement("div");
+      },
+      Setting: class {
+        constructor(host) {
+          this.host = host;
+        }
+        setName(name) {
+          this.name = name;
+          return this;
+        }
+        setDesc() {
+          return this;
+        }
+        addToggle(create) {
+          this.add("checkbox", create);
+        }
+        addSlider(create) {
+          this.add("range", create);
+        }
+        add(type, create) {
+          const input = this.host.ownerDocument.createElement("input");
+          input.type = type;
+          input.setAttribute("aria-label", this.name);
+          this.host.append(input);
+          create({
+            setValue(v) {
+              if (type === "checkbox") input.checked = v;
+              else input.value = v;
+              return this;
+            },
+            setLimits(min, max, step) {
+              Object.assign(input, { min, max, step });
+              return this;
+            },
+            setDynamicTooltip() {
+              return this;
+            },
+            onChange(fn) {
+              input.onchange = () => fn(type === "checkbox" ? input.checked : input.valueAsNumber);
+            },
+          });
+        }
       },
       setIcon: (el, name) => (el.textContent = (name || "").slice(0, 3)),
       Notice: class {
@@ -115,6 +162,7 @@ if (require.main === module)
             api.getSceneElements().map((e) => e.type),
           ]),
         );
+        await tap("Unlink contents (1)");
         await tap("Link contents");
         await drag(310, 325, 70, 55);
         await drag(610, 390, 120, 10);
